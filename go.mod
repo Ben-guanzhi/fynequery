@@ -2,6 +2,8 @@ module fynequery
 
 go 1.27
 
+toolchain go1.27.4
+
 require (
 	filippo.io/edwards25519 v1.2.0 // indirect
 	fyne.io/systray v1.12.3-0.20260810170012-af4e8e793ec4 // indirect
