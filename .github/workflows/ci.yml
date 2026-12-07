@@ -64,7 +64,12 @@ jobs:
       - name: build
         run: go build ./...
       - name: test
-        run: go test -race ./...
+        run: go test -race -covermode=atomic -coverprofile=coverage.out ./...
+      - name: coverage floor（EVOLVE-BASELINE B8，下限只升不降）
+        run: |
+          pct=$(go tool cover -func=coverage.out | tail -1 | awk '{print $3}' | tr -d '%')
+          echo "总覆盖率 ${pct}%（下限 5.0，批次 D 设定）"
+          awk "BEGIN{exit !(${pct}+0 >= 5.0)}" || { echo "::error::覆盖率 ${pct}% 低于下限 5.0%"; exit 1; }
       - name: govulncheck
         # P6 批次 B：补依赖审计（EVOLVE-BASELINE B5）。
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
