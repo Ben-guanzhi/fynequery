@@ -62,7 +62,7 @@ require (
 
 require (
 	fyne.io/fyne/v2 v2.8.2
-	github.com/Ben-guanzhi/dbcore v0.18.4
+	github.com/Ben-guanzhi/dbcore v0.21.0
 	github.com/alicebob/miniredis/v2 v2.40.0
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/microsoft/go-mssqldb v1.12.0
