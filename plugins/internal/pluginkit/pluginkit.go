@@ -10,11 +10,15 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
 	"fynequery/internal/sqlkit"
 	"fynequery/proto"
+
+	"github.com/Ben-guanzhi/dbcore"
+	"github.com/Ben-guanzhi/dbcore/plugindriver"
 )
 
 // Dialect supplies the driver-specific behavior of a plugin.
@@ -109,6 +113,13 @@ type handler struct {
 	server  map[string]string
 	next    int
 
+	// metaOwners maps "<primary>:meta" slot IDs to their primary ConnID, and
+	// metaVersions records the catalog version each slot was opened with.
+	// Guarded by mu.
+	metaOwners   map[string]string
+	metaVersions map[string]string
+	metaParams   map[string]proto.ConnectParams
+
 	// runMu guards inflight: the statements currently running per connection,
 	// so a Cancel request can cancel them while their own request is still
 	// being served (serve runs each request in its own goroutine).
@@ -116,6 +127,9 @@ type handler struct {
 	inflight map[string]map[int]context.CancelFunc
 	runSeq   int
 }
+
+// metaSlotSuffix separates a metadata slot's ConnID from its primary ConnID.
+const metaSlotSuffix = ":meta"
 
 // errQueryCancelled is what a cancelled statement reports, matching the host's
 // db.ErrQueryCancelled vocabulary so the UI can show "cancelled" instead of a
@@ -126,11 +140,14 @@ var errQueryCancelled = errors.New("query cancelled")
 // conns and server, so a missing map would panic on the first success.
 func newHandler(d Dialect) *handler {
 	return &handler{
-		dialect:  d,
-		conns:    map[string]*sql.DB{},
-		txs:      map[string]*sql.Tx{},
-		server:   map[string]string{},
-		inflight: map[string]map[int]context.CancelFunc{},
+		dialect:      d,
+		conns:        map[string]*sql.DB{},
+		txs:          map[string]*sql.Tx{},
+		server:       map[string]string{},
+		metaOwners:   map[string]string{},
+		metaVersions: map[string]string{},
+		metaParams:   map[string]proto.ConnectParams{},
+		inflight:     map[string]map[int]context.CancelFunc{},
 	}
 }
 
@@ -184,12 +201,28 @@ func cancelled(ctx context.Context, err error) bool {
 }
 
 func (h *handler) Meta() proto.MetaResult {
-	return proto.MetaResult{
+	m := proto.MetaResult{
 		Code:        h.dialect.Code(),
 		Name:        h.dialect.Name(),
 		Version:     h.dialect.Version(),
 		DefaultPort: h.dialect.DefaultPort(),
 	}
+	if _, ok := h.dialect.(PageDialect); ok {
+		m.Features = append(m.Features, proto.FeatureBrowsePage)
+	}
+	m.Features = append(m.Features, proto.FeatureMetaSlot, proto.FeatureTransactions)
+	if cd, ok := h.dialect.(CreateDatabaseCapability); ok && !cd.SupportsCreateDatabase() {
+		m.Features = append(m.Features, proto.FeatureCreateDBUnsupported)
+	} else {
+		m.Features = append(m.Features, proto.FeatureCreateDB)
+	}
+	return m
+}
+
+// CreateDatabaseCapability is the optional dialect hook declaring whether
+// in-app CREATE DATABASE is supported (default true).
+type CreateDatabaseCapability interface {
+	SupportsCreateDatabase() bool
 }
 
 func (h *handler) Open(p proto.ConnectParams) (proto.OpenResult, error) {
@@ -203,6 +236,9 @@ func (h *handler) Open(p proto.ConnectParams) (proto.OpenResult, error) {
 	id := fmt.Sprintf("c%d", h.next)
 	h.conns[id] = handle
 	h.server[id] = server
+	if !strings.HasSuffix(id, metaSlotSuffix) {
+		h.metaParams[id] = p
+	}
 	return proto.OpenResult{ConnID: id, Server: server}, nil
 }
 
@@ -211,20 +247,132 @@ func (h *handler) Close(p proto.CloseParams) error {
 	handle, ok := h.conns[p.ConnID]
 	delete(h.conns, p.ConnID)
 	delete(h.server, p.ConnID)
-	if tx, ok := h.txs[p.ConnID]; ok {
-		delete(h.txs, p.ConnID)
-		// Roll back any transaction left open so the server connection does
-		// not leak a dangling transaction after the host goes away.
-		h.mu.Unlock()
-		_ = tx.Rollback()
-		if handle != nil {
-			return handle.Close()
-		}
-		return nil
-	}
+	tx := h.txs[p.ConnID]
+	delete(h.txs, p.ConnID)
+	// A metadata slot belongs to its primary: closing the primary always
+	// closes its slot too so no catalog connection survives the session.
+	slotID := p.ConnID + metaSlotSuffix
+	slot, hasSlot := h.conns[slotID]
+	delete(h.conns, slotID)
+	delete(h.server, slotID)
+	delete(h.metaOwners, slotID)
+	delete(h.metaVersions, slotID)
+	delete(h.metaParams, p.ConnID)
+	delete(h.metaOwners, p.ConnID)
 	h.mu.Unlock()
+
+	if tx != nil {
+		_ = tx.Rollback()
+	}
+	if hasSlot && slot != nil {
+		_ = slot.Close()
+	}
 	if !ok {
 		return fmt.Errorf("unknown connection %q", p.ConnID)
+	}
+	return handle.Close()
+}
+
+// OpenMetaSlot opens (or reuses) a dedicated metadata connection bound to
+// primary ConnID. Catalog reads on this slot never share the primary's server
+// session or manual transaction, so opening a long query or a transaction on
+// the primary cannot starve the schema tree or leak uncommitted DDL. A
+// non-empty catalogVersion that differs from the cached slot's retires the
+// stale slot and opens a fresh one.
+func (h *handler) OpenMetaSlot(p proto.OpenMetaSlotParams) (proto.OpenResult, error) {
+	// Validate the primary exists before dialing anything.
+	if _, err := h.conn(p.ConnID); err != nil {
+		return proto.OpenResult{}, err
+	}
+	if strings.HasSuffix(p.ConnID, metaSlotSuffix) {
+		return proto.OpenResult{}, fmt.Errorf("cannot open a metadata slot for a metadata slot %q", p.ConnID)
+	}
+	slotID := p.ConnID + metaSlotSuffix
+
+	h.mu.Lock()
+	if slotIDHandle, ok := h.conns[slotID]; ok {
+		owner, isMeta := h.metaOwners[slotID]
+		if isMeta && owner == p.ConnID {
+			if p.CatalogVersion == "" || h.metaVersions[slotID] == p.CatalogVersion {
+				server := h.server[slotID]
+				h.mu.Unlock()
+				return proto.OpenResult{ConnID: slotID, Server: server}, nil
+			}
+			// Catalog version moved: retire the stale slot before reopening.
+			delete(h.conns, slotID)
+			delete(h.server, slotID)
+			delete(h.metaOwners, slotID)
+			delete(h.metaVersions, slotID)
+			h.mu.Unlock()
+			_ = slotIDHandle.Close()
+		} else {
+			h.mu.Unlock()
+			return proto.OpenResult{}, fmt.Errorf("metadata slot %q collides with an existing connection", slotID)
+		}
+	} else {
+		h.mu.Unlock()
+	}
+
+	// Replay the primary's original ConnectParams so the dialect builds the
+	// exact same DSN, credentials and scope without any of them riding the wire.
+	h.mu.Lock()
+	orig, ok := h.metaParams[p.ConnID]
+	h.mu.Unlock()
+	if !ok {
+		return proto.OpenResult{}, fmt.Errorf("no connect params recorded for %q", p.ConnID)
+	}
+	// An in-memory database exists only on one physical handle: a second
+	// connection would see an empty, unrelated database. Report
+	// ErrNotSupported so the host uses the primary connID for catalog reads.
+	if isEphemeralMemory(h.dialect.Code(), orig) {
+		return proto.OpenResult{}, fmt.Errorf("%w: in-memory database shares its primary connection for catalog reads", dbcore.ErrNotSupported)
+	}
+	handle, server, err := h.dialect.Open(orig)
+	if err != nil {
+		return proto.OpenResult{}, err
+	}
+	h.mu.Lock()
+	if _, exists := h.conns[p.ConnID]; !exists {
+		h.mu.Unlock()
+		_ = handle.Close()
+		return proto.OpenResult{}, fmt.Errorf("primary connection %q closed while opening metadata slot", p.ConnID)
+	}
+	if _, race := h.conns[slotID]; race {
+		// Another request won the race to open this slot; keep the winner.
+		server = h.server[slotID]
+		h.mu.Unlock()
+		_ = handle.Close()
+		return proto.OpenResult{ConnID: slotID, Server: server}, nil
+	}
+	h.conns[slotID] = handle
+	h.server[slotID] = server
+	h.metaOwners[slotID] = p.ConnID
+	h.metaVersions[slotID] = p.CatalogVersion
+	h.mu.Unlock()
+	return proto.OpenResult{ConnID: slotID, Server: server}, nil
+}
+
+func isEphemeralMemory(code string, p proto.ConnectParams) bool {
+	return code == "sqlite" && (strings.Contains(strings.ToLower(p.Database), ":memory:") ||
+		strings.Contains(strings.ToLower(p.Host), ":memory:"))
+}
+
+// CloseMetaSlot closes a metadata slot by its slot ConnID. Non-slot IDs (in
+// particular a primary connection ID) are refused explicitly.
+func (h *handler) CloseMetaSlot(p proto.CloseMetaSlotParams) error {
+	if !strings.HasSuffix(p.ConnID, metaSlotSuffix) {
+		return fmt.Errorf("CloseMetaSlot only accepts a metadata slot ID (got %q)", p.ConnID)
+	}
+	h.mu.Lock()
+	_, isMeta := h.metaOwners[p.ConnID]
+	handle, ok := h.conns[p.ConnID]
+	delete(h.conns, p.ConnID)
+	delete(h.server, p.ConnID)
+	delete(h.metaOwners, p.ConnID)
+	delete(h.metaVersions, p.ConnID)
+	h.mu.Unlock()
+	if !isMeta || !ok {
+		return nil
 	}
 	return handle.Close()
 }
@@ -287,23 +435,69 @@ func (h *handler) Query(p proto.QueryParams) (proto.QueryResult, error) {
 	return res, err
 }
 
+// PageDialect is the optional dialect extension supplying a dbcore.Dialect for
+// structured browse queries. Dialects that only implement the base Dialect keep
+// first-page browsing and reject Filter/Sort/Offset with ErrNotSupported.
+type PageDialect interface {
+	PageDialect() dbcore.Dialect
+}
+
 func (h *handler) Browse(p proto.BrowseParams) (proto.QueryResult, error) {
+	pd, ok := h.dialect.(PageDialect)
+	if !ok {
+		if len(p.Filter) > 0 || len(p.Sort) > 0 || len(p.After) > 0 || p.Offset != 0 || p.Schema != "" || strings.TrimSpace(p.Where) != "" {
+			return proto.QueryResult{}, fmt.Errorf("%w: pluginkit dialect %s does not support browse filtering, sorting or paging", dbcore.ErrNotSupported, h.dialect.Code())
+		}
+		if p.Limit <= 0 {
+			p.Limit = 1000
+		}
+		q, err := h.querier(p.ConnID)
+		if err != nil {
+			return proto.QueryResult{}, err
+		}
+		ctx, done := h.trackRun(p.ConnID)
+		defer done()
+		res, err := sqlkit.RunCtx(q, ctx, h.dialect.BrowseSQL(p.Table, p.Limit), p.Limit)
+		if cancelled(ctx, err) {
+			return proto.QueryResult{}, errQueryCancelled
+		}
+		return res, err
+	}
 	q, err := h.querier(p.ConnID)
 	if err != nil {
 		return proto.QueryResult{}, err
 	}
-	// P1-1 回归：Filter/Sort/After 非空时必须报错，不能静默忽略。
-	// 旧写法只用 p.Table 和 p.Limit 构建 SQL，过滤条件被丢弃，
-	// 插件返回未过滤的行——调用方看到自己没要求的数据。
-	if len(p.Filter) > 0 || len(p.Sort) > 0 || len(p.After) > 0 {
-		return proto.QueryResult{}, fmt.Errorf("pluginkit: browse with filter/sort/after is not supported (got %d filter(s), %d sort key(s), %d after value(s))", len(p.Filter), len(p.Sort), len(p.After))
+	filters := make([]dbcore.FilterExpr, 0, len(p.Filter))
+	for _, f := range p.Filter {
+		fe, err := sqlkit.BrowseFilterFromProto(f)
+		if err != nil {
+			return proto.QueryResult{}, err
+		}
+		filters = append(filters, fe)
 	}
-	if p.Limit <= 0 {
-		p.Limit = 1000
+	order := make([]dbcore.SortKey, 0, len(p.Sort))
+	for _, s := range p.Sort {
+		order = append(order, dbcore.SortKey{Column: s.Column, Desc: s.Desc})
+	}
+	after := make([]dbcore.Value, 0, len(p.After))
+	for _, a := range p.After {
+		v, err := plugindriver.DecodeValue(a)
+		if err != nil {
+			return proto.QueryResult{}, err
+		}
+		after = append(after, v)
+	}
+	limit := p.Limit
+	if limit <= 0 {
+		limit = sqlkit.DefaultBrowseLimit
+	}
+	stmt, args, err := sqlkit.BuildBrowseQuery(pd.PageDialect(), p.Schema, p.Table, limit, p.Offset, filters, order, p.Where, after)
+	if err != nil {
+		return proto.QueryResult{}, err
 	}
 	ctx, done := h.trackRun(p.ConnID)
 	defer done()
-	res, err := sqlkit.RunCtx(q, ctx, h.dialect.BrowseSQL(p.Table, p.Limit), p.Limit)
+	res, err := sqlkit.RunBrowseQuery(ctx, q, stmt, args, limit)
 	if cancelled(ctx, err) {
 		return proto.QueryResult{}, errQueryCancelled
 	}
@@ -425,6 +619,11 @@ func (h *handler) ApplyBatch(p proto.DMLBatchParams) (proto.DMLResult, error) {
 // Begin starts a transaction on the connection. A second Begin without an
 // intervening Commit/Rollback fails.
 func (h *handler) Begin(p proto.TxParams) error {
+	// Refuse manual transactions on metadata slots: a metadata slot is a
+	// read-only catalog lane, never a user's transactional session.
+	if strings.HasSuffix(p.ConnID, metaSlotSuffix) {
+		return fmt.Errorf("metadata slot %q cannot hold a manual transaction", p.ConnID)
+	}
 	h.mu.Lock()
 	if _, ok := h.txs[p.ConnID]; ok {
 		h.mu.Unlock()
@@ -441,6 +640,19 @@ func (h *handler) Begin(p proto.TxParams) error {
 		return err
 	}
 	h.mu.Lock()
+	// Re-check under the lock: a concurrent Begin or Close may have landed
+	// while handle.Begin() was in flight. Losing or orphaned transactions
+	// must be rolled back immediately, never leaked or overwritten.
+	if _, exists := h.txs[p.ConnID]; exists {
+		h.mu.Unlock()
+		_ = tx.Rollback()
+		return fmt.Errorf("transaction already active")
+	}
+	if _, alive := h.conns[p.ConnID]; !alive {
+		h.mu.Unlock()
+		_ = tx.Rollback()
+		return fmt.Errorf("connection %q closed during Begin", p.ConnID)
+	}
 	h.txs[p.ConnID] = tx
 	h.mu.Unlock()
 	return nil

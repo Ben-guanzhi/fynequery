@@ -91,6 +91,11 @@ type queryPane struct {
 	sug           *sugCache           // built + sorted completion candidates (guarded by colMu)
 	colMu         sync.Mutex          // guards colCache / colVersion / colInflight / sug
 	shortcutBound bool
+	// Saved-query handoff: openSavedQuery stashes the SQL (and, for Run Now,
+	// the trimmed text it wants run) until the editor holds it. OnChanged is
+	// the signal; pendingText covers a tab whose renderer is not built yet.
+	pendingText string
+	runOnText   string
 
 	// runGen discards result batches from a superseded run (TablePlus
 	// generation guard). bumpRun returns the new generation. Atomic: bumpRun
@@ -208,6 +213,7 @@ func (qp *queryPane) CreateRenderer() fyne.WidgetRenderer {
 		qp.refreshPos()
 		qp.scheduleAutoComplete()
 		gutter.sync()
+		qp.runIfTextLanded()
 	}
 
 	qp.posLabel = widget.NewLabel("Line 1, Col 1, Pos 0")
@@ -322,6 +328,15 @@ func (qp *queryPane) CreateRenderer() fyne.WidgetRenderer {
 
 	qp.bindEditorShortcuts()
 	qp.updateResultChrome()
+	if qp.pendingText != "" {
+		sql := qp.pendingText
+		qp.pendingText = ""
+		qp.editor.SetText(sql)
+		if qp.runOnText != "" {
+			// Run after this render pass: run() may open a risk-gate dialog.
+			safeGo("run-saved-query", func() { safeDo(qp.runIfTextLanded) })
+		}
+	}
 	return widget.NewSimpleRenderer(split)
 }
 
@@ -879,13 +894,22 @@ func (qp *queryPane) sendGated(stmt string, all []string, i int) {
 		// user can switch to an older run-result tab (or a pin) while batches
 		// are still arriving, and the rows must land in the grid they were
 		// fetched for, not in whatever is on screen at the moment.
+		started := time.Now()
 		var g *dataTable
 		var tab *queryResultTab // this statement's own tab; its meta lands here
 		res, err := sess.Query(stmt, qp.rowLimit())
+		elapsed := time.Since(started).Milliseconds()
 		// Build an empty grid on the UI thread, then stream the rows in so a
 		// large result paints incrementally instead of freezing (TablePlus
 		// TableContentV4.AppendData + generation-guarded session).
 		safeDo(func() {
+			if qp.side != nil {
+				dms := res.DurationMS
+				if dms <= 0 {
+					dms = elapsed
+				}
+				qp.side.appendHistoryRun(stmt, qp.conn.Name, commandHistorySourceUser, dms, err)
+			}
 			if err != nil {
 				qp.timer.Color = hex("#E53935")
 				switch {
@@ -989,9 +1013,6 @@ func (qp *queryPane) sendGated(stmt string, all []string, i int) {
 			qp.logQuery("完成：%d %s · %d ms", affected, noun, res.DurationMS)
 			qp.status.setQueryInfo(statusLine)
 			tab.setMeta(timerText, statusLine)
-			if qp.side != nil {
-				qp.side.appendHistory(stmt, qp.conn.Name)
-			}
 			if i+1 < len(all) {
 				qp.runChainAt(all, i+1)
 			} else {
@@ -1040,8 +1061,13 @@ func (qp *queryPane) applyMultiSets(sets []proto.QueryResult, label, stmt string
 
 func (qp *queryPane) sendGatedMulti(mq db.MultiQuerySession, stmt, label string, all []string, i int) {
 	safeGo("query.run.multi", func() {
+		started := time.Now()
 		sets, err := mq.QueryMulti(stmt, qp.rowLimit())
+		elapsed := time.Since(started).Milliseconds()
 		safeDo(func() {
+			if qp.side != nil {
+				qp.side.appendHistoryRun(stmt, qp.conn.Name, commandHistorySourceUser, elapsed, err)
+			}
 			if err != nil {
 				qp.timer.Color = hex("#E53935")
 				qp.timer.Text = "error"
@@ -1060,9 +1086,6 @@ func (qp *queryPane) sendGatedMulti(mq db.MultiQuerySession, stmt, label string,
 			qp.timer.Text = fmt.Sprintf("%d sets", len(sets))
 			qp.status.setQueryInfo(fmt.Sprintf("%s · %d 个结果集", label, len(sets)))
 			qp.logQuery("完成：%d 个结果集", len(sets))
-			if qp.side != nil {
-				qp.side.appendHistory(stmt, qp.conn.Name)
-			}
 			if i+1 < len(all) {
 				qp.runChainAt(all, i+1)
 			} else {
@@ -1079,7 +1102,7 @@ func (qp *queryPane) finishRun() {
 	// step with the command half. SQL connections are left alone — DML never
 	// changes the table list, and re-scanning it would be pure waste.
 	if qp.onKeysChanged != nil {
-		if _, ok := db.AsKeyPager(qp.session()); ok {
+		if db.Capabilities(qp.session()).KV {
 			qp.onKeysChanged()
 		}
 	}
@@ -1259,6 +1282,9 @@ func (qp *queryPane) streamGrid(state *streamState, pcols []proto.ColumnInfo, la
 // finishStream finalises a streaming run: surfaces errors (mirroring the
 // non-streaming path), or shows the row/affected count and continues the chain.
 func (qp *queryPane) finishStream(state *streamState, res proto.QueryResult, err error, stmt, label string, all []string, i int) {
+	if qp.side != nil {
+		qp.side.appendHistoryRun(stmt, qp.conn.Name, commandHistorySourceUser, res.DurationMS, err)
+	}
 	if err != nil {
 		qp.timer.Color = hex("#E53935")
 		switch {
@@ -1321,9 +1347,6 @@ func (qp *queryPane) finishStream(state *streamState, res proto.QueryResult, err
 	qp.logQuery("完成：%d %s · %d ms", affected, noun, res.DurationMS)
 	qp.status.setQueryInfo(statusLine)
 	state.tab.setMeta(timerText, statusLine)
-	if qp.side != nil {
-		qp.side.appendHistory(stmt, qp.conn.Name)
-	}
 	if i+1 < len(all) {
 		qp.runChainAt(all, i+1)
 	} else {
@@ -1336,7 +1359,11 @@ func (qp *queryPane) finishStream(state *streamState, res proto.QueryResult, err
 func (qp *queryPane) cancelRun() {
 	c, ok := db.AsCanceller(qp.session())
 	if !ok {
-		showInfo(qp.window, "Cancel", "This connection does not support cancelling queries.")
+		// A session without KillQuery still runs the statement: report the
+		// limitation non-modally in the query log and status bar instead of
+		// interrupting the user with a blocking dialog they cannot act on.
+		qp.logQuery("当前连接不支持取消查询，语句将继续运行直至完成或超时")
+		qp.status.setQueryInfo("该连接不支持取消（KillQuery 不可用）")
 		return
 	}
 	safeGo("query.cancel", func() {
@@ -1683,4 +1710,15 @@ func max64(a, b int64) int64 {
 		return a
 	}
 	return b
+}
+
+// runIfTextLanded fires a saved query armed by openSavedQuery once the editor
+// holds that exact text. OnChanged calls it on every edit (the 50ms sleep it
+// replaces raced slow UI frames and could run the wrong text).
+func (qp *queryPane) runIfTextLanded() {
+	if qp.runOnText == "" || qp.editor == nil || strings.TrimSpace(qp.editor.Text) != qp.runOnText {
+		return
+	}
+	qp.runOnText = ""
+	qp.run()
 }

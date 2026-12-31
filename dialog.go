@@ -17,6 +17,7 @@ import (
 	"fyne.io/fyne/v2/widget"
 
 	"fynequery/db"
+	"fynequery/internal/connstore"
 )
 
 func showNewConnectionDialog(w fyne.Window, onConnect func(Connection, db.Session)) {
@@ -58,8 +59,9 @@ func showConnectionDialog(w fyne.Window, seed Connection, onConnect func(Connect
 	}
 	cf.form.OnSubmit = func() {
 		c := cf.build()
-		// Port must be numeric when set (SQLite is file-based and skips it).
-		if c.Driver != "sqlite" && c.Port != "" {
+		// Port must be numeric when set. Drivers with no conventional port
+		// (file-based engines like SQLite) skip this; no driver-name switch.
+		if db.DefaultPort(c.Driver) != "" && c.Port != "" {
 			if _, err := strconv.Atoi(c.Port); err != nil {
 				showInfo(w, "New Connection", "端口必须是数字。")
 				return
@@ -96,7 +98,7 @@ func showConnectionDialog(w fyne.Window, seed Connection, onConnect func(Connect
 // list afterwards. Grouping/tags are preserved (the sheet does not edit them).
 func showEditConnectionDialog(w fyne.Window, orig Connection, onSaved func()) {
 	seed := orig
-	seed.resolvePassword() // prefill the (possibly keyring-stored) password
+	seed.ResolvePassword() // prefill the (possibly keyring-stored) password
 	cf := newConnectionForm(w, seed)
 	if cf == nil {
 		return
@@ -261,7 +263,7 @@ func newConnectionForm(w fyne.Window, seed Connection) *connectionForm {
 	}
 
 	keyringChk := widget.NewCheck("Store password in Windows keyring", func(bool) {})
-	if keyringAvailable() {
+	if connstore.KeyringAvailable() {
 		keyringChk.SetChecked(seed.UseKeyring)
 	} else {
 		keyringChk.Disable() // non-Windows platforms keep the plaintext fallback
@@ -371,7 +373,7 @@ func newConnectionForm(w fyne.Window, seed Connection) *connectionForm {
 			Tags:        []string{"loc"},
 			StatusColor: colorSel.Selected,
 			SafeMode:    safeModeForName(safeSel.Selected),
-			UseKeyring:  keyringChk.Checked && keyringAvailable() && pass.Text != "",
+			UseKeyring:  keyringChk.Checked && connstore.KeyringAvailable() && pass.Text != "",
 			SSH: db.SSHConfig{
 				Enabled:       sshEnable.Checked,
 				Host:          sshHost.Text,

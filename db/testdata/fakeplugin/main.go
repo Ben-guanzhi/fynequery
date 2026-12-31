@@ -13,7 +13,8 @@ import (
 type fakeHandler struct{}
 
 func (fakeHandler) Meta() proto.MetaResult {
-	return proto.MetaResult{Code: "fake", Name: "FakeDB", Version: "test", DefaultPort: "1234"}
+	return proto.MetaResult{Code: "fake", Name: "FakeDB", Version: "test", DefaultPort: "1234",
+		Features: []string{proto.FeatureBrowsePage}}
 }
 
 func (fakeHandler) Open(p proto.ConnectParams) (proto.OpenResult, error) {
@@ -50,7 +51,12 @@ func (fakeHandler) Query(p proto.QueryParams) (proto.QueryResult, error) {
 }
 
 func (fakeHandler) Browse(p proto.BrowseParams) (proto.QueryResult, error) {
-	return fakeHandler{}.Query(proto.QueryParams{})
+	return proto.QueryResult{
+		Columns: []proto.ColumnInfo{{Name: "table"}, {Name: "schema"}, {Name: "where"}},
+		Rows: [][]proto.CellPayload{{
+			proto.TextCell(p.Table), proto.TextCell(p.Schema), proto.TextCell(p.Where),
+		}},
+	}, nil
 }
 
 func (fakeHandler) CreateDatabase(p proto.CreateDBParams) error {

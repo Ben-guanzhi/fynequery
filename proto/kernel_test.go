@@ -57,6 +57,16 @@ func TestLegacyBannerIsStillAccepted(t *testing.T) {
 	if err := AcceptsBanner(Banner{Proto: "something-else", Version: 1}); err == nil {
 		t.Fatal("an unknown protocol must be refused")
 	}
+	// A known protocol name with a mismatched wire version is refused: the
+	// banner Version is the protocol version, not the plugin's build version.
+	for _, v := range []int{0, ProtocolVersion - 1, ProtocolVersion + 1} {
+		if err := AcceptsBanner(Banner{Proto: ProtocolName, Version: v}); err == nil {
+			t.Fatalf("version %d must be refused when host speaks %d", v, ProtocolVersion)
+		}
+		if err := AcceptsBanner(Banner{Proto: LegacyProtocolName, Version: v}); err == nil {
+			t.Fatalf("legacy name with version %d must still refuse version mismatch", v)
+		}
+	}
 }
 
 // The envelopes are the kernel's, so a frame written by one is read by the other.

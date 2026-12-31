@@ -125,7 +125,7 @@ func TestRedisSessionEndToEnd(t *testing.T) {
 		t.Errorf("hash columns = %v", got)
 	}
 
-	res, err := sess.Browse("user:1", 10)
+	res, err := sess.Browse(BrowseOptions{Table: "user:1", Limit: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +133,7 @@ func TestRedisSessionEndToEnd(t *testing.T) {
 		t.Errorf("hash rows = %v", got)
 	}
 
-	res, err = sess.Browse("greeting", 10)
+	res, err = sess.Browse(BrowseOptions{Table: "greeting", Limit: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,7 +141,7 @@ func TestRedisSessionEndToEnd(t *testing.T) {
 		t.Errorf("string rows = %v", got)
 	}
 
-	res, err = sess.Browse("queue", 1)
+	res, err = sess.Browse(BrowseOptions{Table: "queue", Limit: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +149,7 @@ func TestRedisSessionEndToEnd(t *testing.T) {
 		t.Errorf("list rows with limit = %v", got)
 	}
 
-	res, err = sess.Browse("rank", 10)
+	res, err = sess.Browse(BrowseOptions{Table: "rank", Limit: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -385,7 +385,7 @@ func TestRedisSetValue(t *testing.T) {
 		{"queue", [][]string{{"0", "first"}, {"1", "SECOND"}}},
 		{"rank", [][]string{{"alice", "2.5"}}},
 	} {
-		res, err := sess.Browse(tc.key, 10)
+		res, err := sess.Browse(BrowseOptions{Table: tc.key, Limit: 10})
 		if err != nil {
 			t.Fatalf("Browse(%s): %v", tc.key, err)
 		}
@@ -582,7 +582,7 @@ func TestRedisDeleteValue(t *testing.T) {
 		{"tags", [][]string{{"y"}}},
 		{"rank", [][]string{{"high", "9"}}},
 	} {
-		res, err := sess.Browse(tc.key, 10)
+		res, err := sess.Browse(BrowseOptions{Table: tc.key, Limit: 10})
 		if err != nil {
 			t.Fatalf("Browse(%s): %v", tc.key, err)
 		}
@@ -593,7 +593,7 @@ func TestRedisDeleteValue(t *testing.T) {
 	if ttl := mr.TTL("user:1"); ttl <= 0 {
 		t.Errorf("element delete cleared the key TTL (%v)", ttl)
 	}
-	res, err := sess.Browse("events", 10)
+	res, err := sess.Browse(BrowseOptions{Table: "events", Limit: 10})
 	if err != nil || len(res.Rows) != 0 {
 		t.Errorf("stream rows after delete = %v, %v; want empty", rowStrings(res.StringRows()), err)
 	}
@@ -685,7 +685,7 @@ func TestRedisBrowseBounded(t *testing.T) {
 	}
 	defer sess.Close()
 
-	res, err := sess.Browse("biglist", 10)
+	res, err := sess.Browse(BrowseOptions{Table: "biglist", Limit: 10})
 	if err != nil {
 		t.Fatalf("Browse(biglist): %v", err)
 	}
@@ -699,7 +699,7 @@ func TestRedisBrowseBounded(t *testing.T) {
 		t.Fatalf("Browse(biglist) first window = %q..%q, want item0000..item0009", got[0][1], got[9][1])
 	}
 
-	res, err = sess.Browse("bigstr", 10)
+	res, err = sess.Browse(BrowseOptions{Table: "bigstr", Limit: 10})
 	if err != nil {
 		t.Fatalf("Browse(bigstr): %v", err)
 	}
@@ -719,7 +719,7 @@ func TestRedisBrowseBounded(t *testing.T) {
 	if err := mr.Set("small", "tiny"); err != nil {
 		t.Fatal(err)
 	}
-	res, err = sess.Browse("small", 10)
+	res, err = sess.Browse(BrowseOptions{Table: "small", Limit: 10})
 	if err != nil {
 		t.Fatalf("Browse(small): %v", err)
 	}

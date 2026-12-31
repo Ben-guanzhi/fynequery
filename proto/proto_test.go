@@ -7,9 +7,12 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
+
+	"github.com/Ben-guanzhi/dbcore"
 )
 
 type testHandler struct{}
@@ -94,6 +97,14 @@ func (testHandler) Cancel(p CancelParams) error {
 
 func (testHandler) Metrics(p MetricsParams) (MetricsResult, error) {
 	return MetricsResult{Metrics: []Metric{{Label: "Uptime", Value: "1h"}}}, nil
+}
+
+// unsupportedHandler returns dbcore.ErrNotSupported from a handler method so
+// the serve loop's wire-code encoding can be pinned.
+type unsupportedHandler struct{ testHandler }
+
+func (unsupportedHandler) Metrics(MetricsParams) (MetricsResult, error) {
+	return MetricsResult{}, fmt.Errorf("metrics disabled: %w", dbcore.ErrNotSupported)
 }
 
 // client is the host side of the pipe pair.
@@ -387,5 +398,34 @@ func TestServeCancelRoundTrip(t *testing.T) {
 	resp, err = c.call(12, MethodCancel, json.RawMessage(raw))
 	if err != nil || !strings.Contains(resp.Error, "no active query") {
 		t.Fatalf("cancel empty: resp=%+v err=%v", resp, err)
+	}
+}
+
+// TestServeEncodesNotSupportedCodes pins both halves of errorCode on the wire:
+// an unknown method name and a handler returning dbcore.ErrNotSupported both
+// set Code = ERR_NOT_SUPPORTED, and the unknown-method message keeps the
+// "unknown method" substring legacy hosts match for method fallback.
+func TestServeEncodesNotSupportedCodes(t *testing.T) {
+	reqR, reqW := io.Pipe()
+	respR, respW := io.Pipe()
+	go func() { _ = serve(unsupportedHandler{}, Banner{Proto: ProtocolName, Version: ProtocolVersion}, reqR, respW) }()
+
+	c := &client{w: reqW, r: bufio.NewReader(respR)}
+	c.r.ReadString('\n') // banner
+
+	resp, err := c.call(1, "nope", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Code != dbcore.ErrCodeNotSupported || !strings.Contains(resp.Error, "unknown method") {
+		t.Fatalf("unknown method response = %+v, want Code ERR_NOT_SUPPORTED and 'unknown method' text", resp)
+	}
+
+	resp, err = c.call(2, MethodMetrics, MetricsParams{ConnID: "c1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Code != dbcore.ErrCodeNotSupported || !strings.Contains(resp.Error, "metrics disabled") {
+		t.Fatalf("ErrNotSupported handler response = %+v, want Code ERR_NOT_SUPPORTED", resp)
 	}
 }

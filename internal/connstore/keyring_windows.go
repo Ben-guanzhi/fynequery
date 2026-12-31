@@ -1,6 +1,6 @@
 //go:build windows
 
-package main
+package connstore
 
 // Windows Credential Manager storage for connection passwords, via the
 // wincred C API (ADVAPI32) through golang.org/x/sys/windows — no extra
@@ -46,12 +46,12 @@ var (
 
 func credTarget(name string) string { return "TablePro\\fynequery\\" + name }
 
-// keyringAvailable reports whether wincred works on this platform.
-func keyringAvailable() bool { return true }
+// KeyringAvailable reports whether wincred works on this platform.
+func KeyringAvailable() bool { return true }
 
-// keyringSet stores value under the connection's credential target,
+// KeyringSet stores value under the connection's credential target,
 // replacing any existing credential.
-func keyringSet(name, value string) error {
+func KeyringSet(name, value string) error {
 	target, err := windows.UTF16PtrFromString(credTarget(name))
 	if err != nil {
 		return err
@@ -79,9 +79,9 @@ func keyringSet(name, value string) error {
 	return nil
 }
 
-// keyringGet reads the credential for a connection; found is false when the
+// KeyringGet reads the credential for a connection; found is false when the
 // credential does not exist.
-func keyringGet(name string) (string, bool) {
+func KeyringGet(name string) (string, bool) {
 	target, err := windows.UTF16PtrFromString(credTarget(name))
 	if err != nil {
 		return "", false
@@ -104,8 +104,8 @@ func keyringGet(name string) (string, bool) {
 	return v, true
 }
 
-// keyringDelete removes the credential (absent credentials are not an error).
-func keyringDelete(name string) error {
+// KeyringDelete removes the credential (absent credentials are not an error).
+func KeyringDelete(name string) error {
 	target, err := windows.UTF16PtrFromString(credTarget(name))
 	if err != nil {
 		return err

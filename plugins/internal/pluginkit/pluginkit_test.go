@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Ben-guanzhi/dbcore"
+	"github.com/Ben-guanzhi/dbcore/sqlite"
 	_ "modernc.org/sqlite" // registers the "sqlite" driver for the handler test
 
 	"fynequery/proto"
@@ -567,5 +569,149 @@ func TestBrowseRejectsFilterSortAfter(t *testing.T) {
 	if _, err := h.Browse(proto.BrowseParams{ConnID: id, Table: "t",
 		After: []proto.CellPayload{{Kind: "text", Text: "1"}}}); err == nil {
 		t.Fatal("Browse with after must fail, not silently drop it")
+	}
+}
+
+type sqlitePageDialect struct{ sqliteTxDialect }
+
+func (sqlitePageDialect) PageDialect() dbcore.Dialect { return sqlite.SQLiteDialect{} }
+
+func TestPageDialectAdvertisesFeatureAndExecutesPage(t *testing.T) {
+	h := newHandler(sqlitePageDialect{})
+	defer h.Close(proto.CloseParams{})
+	m := h.Meta()
+	if len(m.Features) != 4 || m.Features[0] != proto.FeatureBrowsePage || m.Features[1] != proto.FeatureMetaSlot || m.Features[2] != proto.FeatureTransactions || m.Features[3] != proto.FeatureCreateDB {
+		t.Fatalf("Meta.Features = %v, want [browse.page meta.slot tx create.db]", m.Features)
+	}
+	open, err := h.Open(proto.ConnectParams{})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	id := open.ConnID
+	handle, err := h.conn(id)
+	if err != nil {
+		t.Fatalf("conn: %v", err)
+	}
+	for _, v := range []string{"a", "b", "c", "d"} {
+		if _, err := handle.Exec("INSERT INTO t (v) VALUES (?)", v); err != nil {
+			t.Fatalf("insert %s: %v", v, err)
+		}
+	}
+	// Limit/Offset/Where/Sort reach SQL as bound parameters, not string concat.
+	res, err := h.Browse(proto.BrowseParams{
+		ConnID: id, Table: "t", Limit: 2, Offset: 1, Where: "id > 0 AND v <> 'x'",
+		Sort: []proto.SortArg{{Column: "id", Desc: true}},
+	})
+	if err != nil {
+		t.Fatalf("Browse: %v", err)
+	}
+	// Sorted desc ids = 4,3,2,1; offset 1, limit 2 -> 3, 2.
+	if len(res.Rows) != 2 {
+		t.Fatalf("rows = %d, want 2", len(res.Rows))
+	}
+	v0 := proto.CellText(res.Rows[0][1])
+	v1 := proto.CellText(res.Rows[1][1])
+	if v0 != "c" || v1 != "b" {
+		t.Fatalf("page values = [%s %s], want [c b] (ids 3,2)", v0, v1)
+	}
+}
+
+// metaSlotFileDialect opens a file-backed SQLite DB with MaxOpenConns(1), so a
+// manual transaction on the primary genuinely holds its ONLY connection. If
+// catalog reads wrongly reused the primary pool they would block or fail.
+type metaSlotFileDialect struct{ sqliteTxDialect }
+
+func (metaSlotFileDialect) Code() string { return "sqlite" }
+
+func (metaSlotFileDialect) Open(p proto.ConnectParams) (*sql.DB, string, error) {
+	h, err := sql.Open("sqlite", p.Database)
+	if err != nil {
+		return nil, "", err
+	}
+	h.SetMaxOpenConns(1)
+	return h, "sqlite-file", nil
+}
+
+func TestMetaSlotIsolationAndLifecycle(t *testing.T) {
+	path := t.TempDir() + "/cat.db"
+	h := newHandler(metaSlotFileDialect{})
+	defer h.Close(proto.CloseParams{})
+	open, err := h.Open(proto.ConnectParams{Database: path})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	id := open.ConnID
+	if _, err := h.Query(proto.QueryParams{ConnID: id, SQL: "CREATE TABLE t1 (id INTEGER)"}); err != nil {
+		t.Fatalf("create t1: %v", err)
+	}
+
+	// Metadata slot opens on its own physical connection and lists committed DDL.
+	slot, err := h.OpenMetaSlot(proto.OpenMetaSlotParams{ConnID: id, CatalogVersion: "1"})
+	if err != nil {
+		t.Fatalf("OpenMetaSlot: %v", err)
+	}
+	if slot.ConnID == id {
+		t.Fatal("metadata slot must not reuse the primary connID")
+	}
+
+	// Hold a transaction open on the primary with an uncommitted table.
+	if err := h.Begin(proto.TxParams{ConnID: id}); err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	if _, err := h.Query(proto.QueryParams{ConnID: id, SQL: "CREATE TABLE tx_only (id INTEGER)"}); err != nil {
+		t.Fatalf("create tx_only in tx: %v", err)
+	}
+	dbHandle, err := h.conn(slot.ConnID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := dbHandle.QueryContext(t.Context(), "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+	if err != nil {
+		t.Fatalf("query slot while primary tx open: %v", err)
+	}
+	var names []string
+	for rows.Next() {
+		var n string
+		_ = rows.Scan(&n)
+		names = append(names, n)
+	}
+	rows.Close()
+	if len(names) != 1 || names[0] != "t1" {
+		t.Fatalf("slot must see committed t1 and NOT uncommitted tx_only, got %v", names)
+	}
+	if err := h.Rollback(proto.TxParams{ConnID: id}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Slot refuses manual transactions and refuses CloseMetaSlot on a primary.
+	if err := h.Begin(proto.TxParams{ConnID: slot.ConnID}); err == nil {
+		t.Fatal("Begin on a metadata slot must be rejected")
+	}
+	if err := h.CloseMetaSlot(proto.CloseMetaSlotParams{ConnID: id}); err == nil {
+		t.Fatal("CloseMetaSlot on a primary connID must be rejected")
+	}
+
+	// Same CatalogVersion reuses the slot; a bumped CatalogVersion replaces it.
+	again, err := h.OpenMetaSlot(proto.OpenMetaSlotParams{ConnID: id, CatalogVersion: "1"})
+	if err != nil || again.ConnID != slot.ConnID {
+		t.Fatalf("same catalog version must reuse slot: %+v %v", again, err)
+	}
+	oldHandle := dbHandle
+	if _, err := h.OpenMetaSlot(proto.OpenMetaSlotParams{ConnID: id, CatalogVersion: "2"}); err != nil {
+		t.Fatalf("bumped catalog version: %v", err)
+	}
+	if _, err := h.conn(slot.ConnID); err != nil {
+		t.Fatal("replaced slot ID remains registered for the primary")
+	}
+	if err := oldHandle.PingContext(t.Context()); err == nil {
+		t.Fatal("old metadata handle must be closed when catalog version changes")
+	}
+
+	// Closing the primary cascades to the metadata slot.
+	if err := h.Close(proto.CloseParams{ConnID: id}); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := h.conn(slot.ConnID); err == nil {
+		t.Fatal("metadata slot must be closed together with its primary")
 	}
 }

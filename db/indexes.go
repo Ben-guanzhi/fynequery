@@ -12,3 +12,8 @@ import "github.com/Ben-guanzhi/dbcore"
 type IndexLister interface {
 	ListIndexes(schema, table string) ([]dbcore.IndexInfo, error)
 }
+
+// AsIndexLister reports whether s can list indexes, unwrapping decorators
+// (pool / SSH tunnel) so a wrapper's forwarding method is not mistaken for
+// real support.
+func AsIndexLister(s Session) (IndexLister, bool) { return asCapability[IndexLister](s) }

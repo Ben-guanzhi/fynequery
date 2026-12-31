@@ -10,6 +10,7 @@ import (
 
 	"fyne.io/fyne/v2"
 
+	"fynequery/db"
 	"fynequery/proto"
 )
 
@@ -52,7 +53,7 @@ func (f fakeERDSession) Tables() ([]proto.ObjectInfo, error) { return nil, nil }
 func (f fakeERDSession) Columns(string) ([]proto.ColumnInfo, error) {
 	return nil, nil
 }
-func (f fakeERDSession) Browse(string, int) (proto.QueryResult, error) {
+func (f fakeERDSession) Browse(db.BrowseOptions) (proto.QueryResult, error) {
 	return proto.QueryResult{}, nil
 }
 func (f fakeERDSession) Close() {}

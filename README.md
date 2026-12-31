@@ -45,7 +45,9 @@ SQLite 通过独立 exe 插件进程提供，主程序启动时自动发现，�
   请求（方法集只增不改，向后兼容已部署插件），插件逐条回
   `{"id":N,"result":...}` 或 `{"id":N,"error":...}`。
   新增数据库类型 = 实现一个 `Dialect`（`plugins/internal/pluginkit`）+
-  `go build` 出一个 `fq-plugin-<name>.exe` 放进 `plugins/` 目录，主程序
+  `go build` 出一个 `fq-plugin-<name>.exe` 放进 `plugins/` 目录，并与同目录的
+  `manifest.json`（`code/version/capabilities/sha256`，`build.ps1` 自动生成）一并部署；
+  发现与每次拉起前都会校验 exe 的 SHA-256，缺条目或不符即 fail-closed 拒绝注册。主程序
   零改动。
 - **线程模型**：所有数据库调用在后台 goroutine，回调经 `fyne.Do` 回 UI 线程。
 - **插件生命周期**：以 `CREATE_NO_WINDOW` 隐藏启动；stderr 重定向到日志；
@@ -106,7 +108,10 @@ go build -o plugins/fq-plugin-sqlite.exe   ./plugins/sqlite
 
 1. 新建 `plugins/<name>/main.go`，实现 `pluginkit.Dialect` 的 8 个方法
    （Code/Name/Version/DefaultPort/Open/ListTables/ListColumns/BrowseSQL）。
-2. `go build -o dist/plugins/fq-plugin-<name>.exe ./plugins/<name>`。
+2. `go build -o dist/plugins/fq-plugin-<name>.exe ./plugins/<name>`，并在
+   `dist/plugins/manifest.json` 加一条 `plugins` 条目（`code`/`version`/
+   `capabilities`/`sha256` 为 exe 的 SHA-256 小写十六进制）——没有条目或哈希不符时
+   宿主拒绝注册。
 3. 重启主程序，类型下拉里自动出现。
 
 ## 测试

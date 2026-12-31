@@ -6,6 +6,10 @@ package db
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +22,28 @@ import (
 	"fynequery/proto"
 )
 
+// writeTestManifest writes a manifest.json beside exe covering code with the
+// exe's real SHA-256 (and the given capabilities).
+func writeTestManifest(t *testing.T, exe, code string, caps ...string) {
+	t.Helper()
+	if caps == nil {
+		caps = []string{}
+	}
+	data, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatalf("read exe: %v", err)
+	}
+	sum := sha256.Sum256(data)
+	m := map[string]any{"plugins": []map[string]any{{
+		"code": code, "version": "test", "capabilities": caps,
+		"sha256": hex.EncodeToString(sum[:]),
+	}}}
+	b, _ := json.Marshal(m)
+	if err := os.WriteFile(filepath.Join(filepath.Dir(exe), pluginManifestFile), b, 0o644); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+}
+
 // buildFakePlugin compiles the testdata plugin into dir and returns its path.
 func buildFakePlugin(t *testing.T) string {
 	t.Helper()
@@ -28,6 +54,7 @@ func buildFakePlugin(t *testing.T) string {
 	if err != nil {
 		t.Fatalf("build fakeplugin: %v\n%s", err, out)
 	}
+	writeTestManifest(t, exe, "fake")
 	return exe
 }
 
@@ -89,9 +116,31 @@ func TestPluginEndToEnd(t *testing.T) {
 		t.Fatalf("empty string rendered as %v, want an empty string", ui[2][0])
 	}
 
-	// Browse reaches the dialect BrowseSQL path through the same pipeline.
-	if _, err := sess.Browse("alpha", 5); err != nil {
+	// Plain first-page browse still uses plain browse.
+	if _, err := sess.Browse(BrowseOptions{Table: "alpha", Limit: 5}); err != nil {
 		t.Fatalf("Browse: %v", err)
+	}
+	// Structured browse goes through browsePage and delivers Schema/Offset/Where.
+	if !Capabilities(sess).BrowsePage {
+		t.Fatal("fakeplugin advertises FeatureBrowsePage; Caps.BrowsePage must be true")
+	}
+	bres, err := sess.Browse(BrowseOptions{Table: "alpha", Schema: "public", Offset: 10, Where: "id > 3"})
+	if err != nil {
+		t.Fatalf("structured Browse: %v", err)
+	}
+	got := bres.StringRows()
+	if len(got) != 1 || *got[0][0] != "alpha" || *got[0][1] != "public" || *got[0][2] != "id > 3" {
+		t.Fatalf("structured Browse echoed rows = %+v", got)
+	}
+
+	// A legacy plugin without FeatureBrowsePage rejects Offset locally with
+	// ErrNotSupported instead of silently dropping Offset via plain browse.
+	sess.(*remoteSession).p.features = nil
+	if c := Capabilities(sess); c.BrowsePage || c.Schema || c.Paging || c.Filter {
+		t.Fatalf("clearing plugin features must drop structured page caps, got %+v", c)
+	}
+	if _, err := sess.Browse(BrowseOptions{Table: "alpha", Offset: 10}); !errors.Is(err, dbcore.ErrNotSupported) {
+		t.Fatalf("legacy Offset browse err = %v, want ErrNotSupported", err)
 	}
 }
 
@@ -129,6 +178,26 @@ func TestPluginUnknownMethod(t *testing.T) {
 	err = p.call(ctx, "nope", nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "unknown method") {
 		t.Fatalf("expected unknown-method error, got %v", err)
+	}
+	if !errors.Is(err, dbcore.ErrNotSupported) {
+		t.Fatalf("unknown-method error must match dbcore.ErrNotSupported, got %v", err)
+	}
+}
+
+// TestNormalizePluginErr pins legacy plain-text mapping and pass-through of
+// ordinary query errors (a query error mentioning "unknown" is not "unknown method").
+func TestNormalizePluginErr(t *testing.T) {
+	legacy := errors.New(`unknown method "cancel"`)
+	got := normalizePluginErr(legacy)
+	if !errors.Is(got, dbcore.ErrNotSupported) || !strings.Contains(got.Error(), "unknown method") {
+		t.Fatalf("legacy unknown method not normalized: %v", got)
+	}
+	plain := errors.New("column unknown_col does not exist")
+	if normalizePluginErr(plain) != plain {
+		t.Fatal("ordinary errors must pass through unchanged")
+	}
+	if normalizePluginErr(nil) != nil {
+		t.Fatal("nil error must stay nil")
 	}
 }
 
@@ -297,6 +366,7 @@ func TestDiscoveryLazyLoading(t *testing.T) {
 	if out, err := exec.Command("go", "build", "-o", exe, "./testdata/fakeplugin").CombinedOutput(); err != nil {
 		t.Fatalf("build fakeplugin: %v\n%s", err, out)
 	}
+	writeTestManifest(t, exe, "lazyfake")
 
 	DiscoverPlugins(filepath.Dir(exe))
 
@@ -609,6 +679,7 @@ func TestUndiscoverPlugins(t *testing.T) {
 	if out, err := exec.Command("go", "build", "-o", exe, "./testdata/fakeplugin").CombinedOutput(); err != nil {
 		t.Fatalf("build fakeplugin: %v\n%s", err, out)
 	}
+	writeTestManifest(t, exe, "undiscfake")
 	dir := filepath.Dir(exe)
 	DiscoverPlugins(dir)
 

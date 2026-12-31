@@ -28,11 +28,8 @@ func (ws *workspace) showFilterDialog() {
 		showInfo(ws.window, "Filter", "Open a table first.")
 		return
 	}
-	// A filter is a WHERE clause, and only SQL drivers have one to offer: the
-	// apply path builds SELECT … WHERE … LIMIT statements, which a Redis
-	// session would parse as commands. Redis keys have no filter equivalent
-	// (the value pager has no predicate), so the sheet refuses to open here.
-	if !ws.pageSupported() {
+	// A filter is a WHERE clause, and only SQL-capable sessions have one to offer.
+	if !ws.caps().Filter {
 		showInfo(ws.window, "Filter", "此连接类型不支持筛选（WHERE 仅 SQL 引擎可用）。")
 		return
 	}
@@ -153,11 +150,10 @@ func (ws *workspace) applyFilter() {
 	// fall back to the plain browse rather than gotoOffset's SQL path.
 	t.filterSQL = ws.filterSQL
 	ws.refreshFilterChip()
-	if strings.TrimSpace(ws.filterSQL) == "" && !ws.pageSupported() {
-		ws.reloadActiveData()
-		return
-	}
-	if !ws.pageSupported() {
+	if !ws.caps().Filter {
+		if strings.TrimSpace(ws.filterSQL) == "" {
+			ws.reloadActiveData()
+		}
 		return
 	}
 	t.offset = -1 // force a reload even when the target offset is 0

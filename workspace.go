@@ -83,7 +83,12 @@ type dataTableTab struct {
 // indexes segments, filter / column pickers) and the details pane shows key
 // metadata. Same verdict the sidebar's kv inventory uses.
 func (ws *workspace) kvMode() bool {
-	return ws.conn.Driver == "redis"
+	if sess := ws.liveSession(); sess != nil {
+		return ws.caps().KV
+	}
+	// No live session yet (initial chrome before the dial lands): use the
+	// driver registry's declared storage family, not a driver-name literal.
+	return db.IsKVDriver(ws.conn.Driver)
 }
 
 // deleteActiveKey deletes the active tab's whole key (KV sessions). The
@@ -264,11 +269,12 @@ type workspace struct {
 	pageMarkBtn      *flatButton       // bottom-bar ≡ shortcut to the column picker
 	deleteKeyBtn     *flatButton       // bottom-bar 删除键 (KV only: whole-key DEL)
 	loadingMu        sync.Mutex
-	loadingGen       int                // generation counter to discard stale async results
-	searchTimer      *time.Timer        // pending KV key-filter debounce
-	searchSeq        int                // drops a debounced filter overtaken by newer typing
-	keepAliveStop    chan struct{}      // closed when the workspace closes, ending the keep-alive ticker
-	invCache         []proto.ObjectInfo // last fetched catalog (approxRows lookup); guarded by loadingMu
+	loadingGen       int           // generation counter to discard stale async results
+	searchTimer      *time.Timer   // pending KV key-filter debounce
+	searchSeq        int           // drops a debounced filter overtaken by newer typing
+	keepAliveStop    chan struct{} // closed when the workspace closes, ending the keep-alive ticker
+	invCache         []invEntry    // fetched catalog with its catalog generation; guarded by loadingMu
+	catalogVersion   uint64        // bumped on every catalog change (DDL/reconnect)
 	// toolbar
 	ribbon        *serverRibbon     // connection ribbon (opens the connection picker)
 	ribbonTLS     string            // TLS version shown in the ribbon ("" = omit)
@@ -351,7 +357,7 @@ func openWorkspace(app fyne.App, conn Connection, sess db.Session, dark bool, on
 	// as switchDatabase/reconnect — a user switch or reconnect supersedes
 	// this dial. Redis is skipped: it has no server-level connection
 	// distinct from DB 0.
-	if conn.Database != "" && conn.Driver != "redis" {
+	if conn.Database != "" && !ws.caps().KV {
 		serverConn := conn
 		serverConn.Database = ""
 		ws.dbSwitchSeq++
@@ -717,7 +723,7 @@ func (ws *workspace) switchDatabase(name string) {
 			ws.updateBanner()
 			ws.logf("已选择数据库 %s", name)
 			ws.syncChrome() // blank center until a table is opened
-			if ws.conn.Driver == "redis" {
+			if ws.kvMode() {
 				// The new session starts with an empty pattern; silently clearing the
 				// box avoids a search text that no longer filters anything.
 				ws.side.resetSearch()
@@ -758,7 +764,8 @@ func (ws *workspace) liveSession() db.Session {
 func (ws *workspace) setSession(s db.Session) {
 	ws.loadingMu.Lock()
 	ws.sess = s
-	ws.invCache = nil // the previous session's catalog says nothing about the new one
+	ws.catalogVersion++ // the previous session's catalog says nothing about the new one
+	ws.invCache = nil
 	ws.loadingMu.Unlock()
 	safeDo(ws.syncTxControls)
 }
@@ -1009,7 +1016,7 @@ func (ws *workspace) build() fyne.CanvasObject {
 	ws.side.onQueryOpen = func(q SavedQuery) { ws.openSavedQuery(q, false) }
 	ws.side.onQuerySave = func() { ws.saveCurrentQuery() }
 	ws.side.onQueryMenu = func(q SavedQuery, pos fyne.Position) { ws.showQueryMenu(q, pos) }
-	ws.side.kv = ws.conn.Driver == "redis"
+	ws.side.kv = ws.kvMode()
 	ws.sideWrap = newPanelBackground(ws.side, func() color.Color { return pal().sidebarBG })
 
 	// ---- status bar + grid (empty until a table is opened) ----
@@ -1155,9 +1162,7 @@ func (ws *workspace) loadInventory() {
 			}
 			list = append(list, fns...)
 			ws.side.setInventory(list, ws.currentDB)
-			ws.loadingMu.Lock()
-			ws.invCache = objs // approxRows reads the catalog from here, no re-pull
-			ws.loadingMu.Unlock()
+			ws.setInvCache(objs) // approxRows reads the catalog from here, no re-pull
 			if kp, ok := db.AsKeyPager(sess); ok {
 				ws.side.setMoreKeys(kp.MoreKeys())
 			} else {
@@ -1877,12 +1882,14 @@ func (ws *workspace) applyDataTab(t *dataTableTab) {
 	ws.refreshFilterChip()
 	// KV keys have no WHERE filter and no column set to pick from: hide the
 	// SQL-only chrome instead of letting it error or show noise on click.
+	// Filter follows Caps.Filter so a legacy plugin without structured pages
+	// hides the button too.
 	kv := ws.kvMode()
 	if ws.filterBtn != nil {
-		if kv {
-			ws.filterBtn.Hide()
-		} else {
+		if ws.caps().Filter {
 			ws.filterBtn.Show()
+		} else {
+			ws.filterBtn.Hide()
 		}
 	}
 	if ws.columnsBtn != nil {
@@ -2046,20 +2053,19 @@ func (ws *workspace) openSavedQuery(q SavedQuery, runNow bool) {
 	sql := q.SQL
 	safeDo(func() {
 		if qp.editor != nil {
+			if runNow {
+				qp.runOnText = strings.TrimSpace(sql)
+			}
 			qp.editor.SetText(sql)
+			qp.runIfTextLanded() // SetText may not fire OnChanged (e.g. same text)
+			return
+		}
+		// Renderer not built yet: CreateRenderer applies the text next frame.
+		qp.pendingText = sql
+		if runNow {
+			qp.runOnText = strings.TrimSpace(sql)
 		}
 	})
-	if runNow {
-		// Give the editor text a beat to land, then run.
-		safeGo("run-saved-query", func() {
-			time.Sleep(50 * time.Millisecond)
-			safeDo(func() {
-				if qp.editor != nil && strings.TrimSpace(qp.editor.Text) == strings.TrimSpace(sql) {
-					qp.run()
-				}
-			})
-		})
-	}
 }
 
 // saveCurrentQuery prompts for a name and (optional) keywords, then stores
@@ -2178,6 +2184,31 @@ func (ws *workspace) syncChrome() {
 			ws.dataStack.Show()
 		} else {
 			ws.dataStack.Hide()
+		}
+	}
+	if ws.side != nil {
+		kv := ws.kvMode()
+		if ws.side.kv != kv {
+			ws.side.kv = kv
+		}
+	}
+	if ws.editBtn != nil {
+		sess := ws.liveSession()
+		editOK := sess != nil && db.Capabilities(sess).Edit
+		if _, kv := db.AsKeyAdmin(sess); kv {
+			editOK = false
+		}
+		if !editOK {
+			ws.editBtn.Hide()
+			if ws.editMode {
+				ws.editMode = false
+				ws.editBtn.setSelected(false)
+				if ws.grid != nil {
+					ws.grid.setEditable(false)
+				}
+			}
+		} else {
+			ws.editBtn.Show()
 		}
 	}
 	if ws.body != nil {
@@ -2325,43 +2356,36 @@ func (ws *workspace) loadTableData(t *dataTableTab, offset int) {
 	filter := t.filterSQL
 	t.gen++
 	gen := t.gen
-	// Snapshot the driver before the goroutine: ws.conn is swapped by
-	// switchDatabase/reconnect on the UI thread, and reading it inside
-	// safeGo races with that write.
-	driver := ws.conn.Driver
+	// Snapshot the session's storage family before the goroutine: ws.conn is
+	// swapped by switchDatabase/reconnect on the UI thread, and reading it
+	// inside safeGo races with that write.
+	isKV := db.Capabilities(sess).KV
 	safeGo("loadTable "+name, func() {
 		var res proto.QueryResult
 		var err error
 		kvNext := ""
 		if strings.TrimSpace(filter) == "" {
-			// A Redis collection reads its first window through the kernel's
-			// value pager when the driver has it: the bounded whole read knew
+			// A KV collection reads its first window through the kernel's
+			// value pager when the session has it: the bounded whole read knew
 			// only "truncated", never how to continue — a million-member key
 			// was its first 300 rows forever.
-			if driver == "redis" {
+			if isKV {
 				if pager, pok := db.AsValuePager(sess); pok {
 					res, _, kvNext, _, err = pager.BrowseValuePage(name, "", browseLimit)
 				} else {
-					res, err = sess.Browse(name, browseLimit)
+					res, err = sess.Browse(db.BrowseOptions{Table: name, Limit: browseLimit})
 				}
 			} else {
-				res, err = sess.Browse(name, browseLimit)
+				res, err = sess.Browse(db.BrowseOptions{Table: name, Limit: browseLimit, Offset: offset})
 			}
-		} else if driver == "redis" {
-			// A Redis key has no WHERE: the filter dialog must not have let a
-			// filter through (showFilterDialog guards on pageSupported), so a
-			// filter reaching here is a state the UI can no longer produce —
-			// report it instead of leaving as an SQL statement to a driver
-			// that parses Redis commands.
-			err = fmt.Errorf("Redis 键不支持筛选，请清除筛选后浏览")
+		} else if !db.Capabilities(sess).Filter {
+			// A session without SQL filtering (e.g. Redis) must never receive
+			// a WHERE clause as a command — surface the state instead.
+			err = fmt.Errorf("此连接不支持筛选，请清除筛选后浏览")
 		} else {
-			// The filtered first page goes through the same dialect tail as the
-			// rest of the pager: T-SQL has no LIMIT, and Oracle spells it
-			// OFFSET/FETCH. Before this, a filtered browse on MSSQL emitted
-			// LIMIT and failed with a syntax error every time.
-			res, err = sess.Query(
-				fmt.Sprintf("SELECT * FROM %s WHERE %s%s",
-					ws.quoteTable(name), filter, ws.pageSuffix(browseLimit, 0)), browseLimit)
+			// Filtering and paging are pushed down to the session's dialect;
+			// the UI never spells LIMIT / OFFSET / FETCH itself.
+			res, err = sess.Browse(db.BrowseOptions{Table: name, Limit: browseLimit, Offset: offset, Where: filter})
 		}
 		safeDo(func() {
 			if ws.liveSession() != sess || gen != t.gen || !ws.tabOpen(t) {
@@ -2392,7 +2416,7 @@ func (ws *workspace) loadTableData(t *dataTableTab, offset int) {
 			t.grid = grid
 			ws.pushTabGrid(t)
 			ws.logf("已加载表 %s：%d 行", name, len(data.Rows))
-			if driver != "redis" {
+			if !isKV {
 				// A KV key has synthetic columns and no indexes: both panes
 				// would be disguise noise (and two wasted round trips).
 				ws.loadStructureTab(t, sess)
@@ -2483,20 +2507,17 @@ func (ws *workspace) loadTablePage(t *dataTableTab, off int) {
 	if sess == nil || t == nil {
 		return
 	}
-	// Only SQL drivers speak OFFSET/LIMIT. The paging buttons are hidden for
-	// the others (pageSupported gates the toolbar), so reaching here is a
-	// state the UI can no longer produce; the guard keeps a Redis key from
-	// ever leaving as a SELECT statement.
-	if !ws.pageSupported() {
+	// Paging buttons are hidden for sessions without SQL paging, so reaching
+	// here with Paging false is a state the UI can no longer produce.
+	if !db.Capabilities(sess).Paging {
 		return
 	}
 	name := t.name
+	filter := t.filterSQL
 	t.gen++
 	gen := t.gen
 	safeGo("page "+name, func() {
-		sql := fmt.Sprintf("SELECT * FROM %s%s%s",
-			ws.quoteTable(name), ws.whereClause(), ws.pageSuffix(browseLimit+1, off))
-		res, err := sess.Query(sql, browseLimit+1)
+		res, err := sess.Browse(db.BrowseOptions{Table: name, Limit: browseLimit + 1, Offset: off, Where: filter})
 		safeDo(func() {
 			if ws.liveSession() != sess || gen != t.gen || !ws.tabOpen(t) {
 				return
@@ -2511,6 +2532,7 @@ func (ws *workspace) loadTablePage(t *dataTableTab, off int) {
 			if hasMore {
 				res.Rows = res.Rows[:browseLimit]
 			}
+			res.Truncated = false
 			data := tableDataFromResult(res, t.totalRows, t.totalApprox)
 			t.offset = off
 			grid := newDataTable(data, ws.status)
@@ -2575,6 +2597,19 @@ func (ws *workspace) loadStructureTab(t *dataTableTab, sess db.Session) {
 // sessions have no SQL indexes, and asking would just log a server error.
 func (ws *workspace) loadIndexesTab(t *dataTableTab, sess db.Session) {
 	if _, ok := db.AsKeyAdmin(sess); ok {
+		return
+	}
+	if !db.Capabilities(sess).Indexes {
+		// Explicit unsupported notice rather than a blank page pretending to
+		// be an empty index list ("没有索引" ≠ "不支持索引元数据").
+		lbl := widget.NewLabelWithStyle("当前连接不支持索引元数据（IndexLister 不可用）",
+			fyne.TextAlignCenter, fyne.TextStyle{})
+		lbl.Importance = widget.LowImportance
+		t.indexObj = lbl
+		if ws.activeData == t {
+			ws.indexPane.Objects = []fyne.CanvasObject{t.indexObj}
+			ws.indexPane.Refresh()
+		}
 		return
 	}
 	name := t.name
@@ -2663,29 +2698,9 @@ func indexRows(data *TableData) [][]string {
 // ---------------------------------------------------------------------------
 // paging
 
-func (ws *workspace) pageSupported() bool {
-	switch ws.conn.Driver {
-	case "mysql", "mariadb", "postgres", "postgresql", "mssql", "sqlserver", "oracle", "sqlite":
-		return true
-	}
-	return false
-}
-
-// pageSuffix renders the dialect's paging tail. T-SQL has no LIMIT/OFFSET; its
-// OFFSET/FETCH requires an ORDER BY, which the synthetic (SELECT NULL)
-// provides when the user did not pick one. Oracle 12c+ shares the OFFSET/FETCH
-// shape (no ORDER BY needed). Everything else here speaks LIMIT/OFFSET. Before
-// this existed, a filtered browse on MSSQL emitted LIMIT and failed with a
-// syntax error every time.
-func (ws *workspace) pageSuffix(limit, offset int) string {
-	switch ws.conn.Driver {
-	case "mssql", "sqlserver":
-		return fmt.Sprintf(" ORDER BY (SELECT NULL) OFFSET %d ROWS FETCH NEXT %d ROWS ONLY", offset, limit)
-	case "oracle":
-		return fmt.Sprintf(" OFFSET %d ROWS FETCH NEXT %d ROWS ONLY", offset, limit)
-	default:
-		return fmt.Sprintf(" LIMIT %d OFFSET %d", limit, offset)
-	}
+// caps is the single entry point for session capability lookups in the UI.
+func (ws *workspace) caps() db.Caps {
+	return db.Capabilities(ws.liveSession())
 }
 
 func (ws *workspace) quoteTable(name string) string {
@@ -2711,16 +2726,29 @@ func (ws *workspace) quoteSQLString(v string) string {
 	return "'" + strings.ReplaceAll(v, "'", "''") + "'"
 }
 
-// updatePaging refreshes the ‹/› button states.
+// updatePaging refreshes the ‹/› button states, hiding the controls when the
+// session has no structured paging so no click can land on an unsupported page.
 func (ws *workspace) updatePaging(canPrev, canNext bool) {
 	if ws.prevBtn == nil {
 		return
 	}
-	if !ws.pageSupported() {
+	paging := ws.caps().Paging
+	if !paging {
 		canPrev, canNext = false, false
 	}
+	if ws.nextBtn != nil {
+		if paging {
+			ws.prevBtn.Show()
+			ws.nextBtn.Show()
+		} else {
+			ws.prevBtn.Hide()
+			ws.nextBtn.Hide()
+		}
+	}
 	ws.prevBtn.SetEnabled(canPrev)
-	ws.nextBtn.SetEnabled(canNext)
+	if ws.nextBtn != nil {
+		ws.nextBtn.SetEnabled(canNext)
+	}
 	if ws.moreValBtn != nil {
 		// The Redis value walk is append-only: the button's visibility IS the
 		// pager's "more" answer (kvNext ""), driven by the active tab.
@@ -2738,11 +2766,8 @@ func (ws *workspace) gotoOffset(off int) {
 	if t == nil || t.name == "" || ws.sess == nil {
 		return
 	}
-	// A driver without SQL paging cannot serve a filtered page either: the
-	// filter would reach loadTablePage and leave as a SELECT … LIMIT … OFFSET
-	// statement to a driver that parses Redis commands. Redis keys have no
-	// offset paging and no WHERE, so the guard covers both shapes at once.
-	if !ws.pageSupported() {
+	// A session without SQL paging cannot serve a filtered page either.
+	if !ws.caps().Paging {
 		return
 	}
 	if off < 0 {
@@ -2769,13 +2794,72 @@ func (ws *workspace) loadIndexes() {
 	ws.loadIndexesTab(t, ws.liveSession())
 }
 
+func (ws *workspace) reloadTable() {
+	if ws.activeData == nil || ws.activeData.name == "" {
+		ws.loadInventory()
+		return
+	}
+	ws.reloadActiveData()
+}
+
+// ---- catalog cache (catalog generation) -----------------------------------
+
+// invEntry is one cached catalog object stamped with the catalog generation at
+// which its data was fetched.
+type invEntry struct {
+	obj proto.ObjectInfo
+	ver uint64
+}
+
+// setInvCache stores objs stamped with the current catalog generation.
+func (ws *workspace) setInvCache(objs []proto.ObjectInfo) {
+	ws.loadingMu.Lock()
+	defer ws.loadingMu.Unlock()
+	ws.invCache = make([]invEntry, len(objs))
+	for i, o := range objs {
+		ws.invCache[i] = invEntry{obj: o, ver: ws.catalogVersion}
+	}
+}
+
+// invalidateCatalogObject bumps the catalog generation and drops only the
+// changed object's cached entry. Every other entry is re-stamped to the new
+// generation: one DDL on one table must not evict the whole catalog (setSession
+// clears everything, because a reconnect says nothing about any old object).
+// A name of "" means "unknown change" and drops every entry.
+func (ws *workspace) invalidateCatalogObject(name string) {
+	ws.loadingMu.Lock()
+	ws.catalogVersion++
+	kept := ws.invCache[:0]
+	for _, e := range ws.invCache {
+		if name == "" || e.obj.Name == name {
+			continue
+		}
+		e.ver = ws.catalogVersion
+		kept = append(kept, e)
+	}
+	ws.invCache = kept
+	ws.loadingMu.Unlock()
+	ws.invalidateObjectViews(name)
+}
+
 // cachedInventory returns the catalog loadInventory fetched, or nil when none
-// is loaded. UI-thread callers must not fall back to a live Tables() — that
-// would put a network round-trip back on the UI thread.
+// is loaded. Entries stamped at an older generation (a fetch that started
+// before the last DDL) are ignored. UI-thread callers must not fall back to a
+// live Tables() — that would put a network round-trip back on the UI thread.
 func (ws *workspace) cachedInventory() []proto.ObjectInfo {
 	ws.loadingMu.Lock()
 	defer ws.loadingMu.Unlock()
-	return ws.invCache
+	out := make([]proto.ObjectInfo, 0, len(ws.invCache))
+	for _, e := range ws.invCache {
+		if e.ver != ws.catalogVersion {
+			continue
+		}
+		out = append(out, e.obj)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // approxRows looks up the inventory entry for the current table in the
@@ -2784,20 +2868,41 @@ func (ws *workspace) cachedInventory() []proto.ObjectInfo {
 // tables). A cold cache (inventory not loaded yet) simply reports "unknown".
 func (ws *workspace) approxRows(name string) (int, bool) {
 	ws.loadingMu.Lock()
-	objs := ws.invCache
-	ws.loadingMu.Unlock()
-	for _, o := range objs {
-		if o.Name == name {
-			return int(o.Rows), o.ApproxRows && o.Rows >= 0
+	defer ws.loadingMu.Unlock()
+	for _, e := range ws.invCache {
+		if e.ver != ws.catalogVersion || e.obj.Name != name {
+			continue
 		}
+		return int(e.obj.Rows), e.obj.ApproxRows && e.obj.Rows >= 0
 	}
 	return -1, false
 }
 
-func (ws *workspace) reloadTable() {
-	if ws.activeData == nil || ws.activeData.name == "" {
-		ws.loadInventory()
-		return
+// invalidateObjectViews drops the per-tab caches that mirror catalog data for
+// the changed object (structure/index panes, completion column cache) so a
+// stale view is never shown after a DDL. UI thread only.
+func (ws *workspace) invalidateObjectViews(name string) {
+	for _, t := range ws.dataTabs {
+		if name == "" || t.name == name {
+			t.structObj = nil
+			t.indexObj = nil
+		}
 	}
-	ws.reloadActiveData()
+	for _, qp := range ws.queryTabs {
+		qp.invalidateColumns(name)
+	}
+}
+
+// invalidateColumns drops the cached column names for table ("" = all) and
+// bumps colVersion so the suggestion cache rebuilds.
+func (qp *queryPane) invalidateColumns(table string) {
+	qp.colMu.Lock()
+	if table == "" {
+		qp.colCache = nil
+	} else {
+		delete(qp.colCache, table)
+	}
+	qp.colVersion++
+	qp.sug = nil
+	qp.colMu.Unlock()
 }

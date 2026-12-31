@@ -12,6 +12,8 @@ import (
 
 	_ "modernc.org/sqlite" // registers the "sqlite" driver
 
+	"github.com/Ben-guanzhi/dbcore"
+	"github.com/Ben-guanzhi/dbcore/sqlite"
 	"github.com/Ben-guanzhi/dbcore/sqltext"
 
 	"fynequery/plugins/internal/pluginkit"
@@ -139,6 +141,9 @@ func (sqliteDialect) ListColumns(db *sql.DB, table string) ([]proto.ColumnInfo, 
 	}
 	return out, rows.Err()
 }
+
+// PageDialect supplies SQLite's dialect for structured browse.
+func (sqliteDialect) PageDialect() dbcore.Dialect { return sqlite.SQLiteDialect{} }
 
 func (sqliteDialect) BrowseSQL(table string, limit int) string {
 	quoted := strings.ReplaceAll(table, `"`, `""`)

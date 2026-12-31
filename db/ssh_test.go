@@ -309,7 +309,7 @@ func (fakeUpdaterSession) Columns(string) ([]proto.ColumnInfo, error) { return n
 func (fakeUpdaterSession) Query(string, int) (proto.QueryResult, error) {
 	return proto.QueryResult{}, nil
 }
-func (fakeUpdaterSession) Browse(string, int) (proto.QueryResult, error) {
+func (fakeUpdaterSession) Browse(BrowseOptions) (proto.QueryResult, error) {
 	return proto.QueryResult{}, nil
 }
 func (fakeUpdaterSession) Close() {}
@@ -330,7 +330,7 @@ func (fakePlainSession) Columns(string) ([]proto.ColumnInfo, error) { return nil
 func (fakePlainSession) Query(string, int) (proto.QueryResult, error) {
 	return proto.QueryResult{}, nil
 }
-func (fakePlainSession) Browse(string, int) (proto.QueryResult, error) {
+func (fakePlainSession) Browse(BrowseOptions) (proto.QueryResult, error) {
 	return proto.QueryResult{}, nil
 }
 func (fakePlainSession) Close() {}

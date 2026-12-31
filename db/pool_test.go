@@ -26,7 +26,7 @@ func (f *poolFakeSession) Columns(string) ([]proto.ColumnInfo, error) {
 func (f *poolFakeSession) Query(string, int) (proto.QueryResult, error) {
 	return proto.QueryResult{}, nil
 }
-func (f *poolFakeSession) Browse(string, int) (proto.QueryResult, error) {
+func (f *poolFakeSession) Browse(BrowseOptions) (proto.QueryResult, error) {
 	return proto.QueryResult{}, nil
 }
 func (f *poolFakeSession) Close() {

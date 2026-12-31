@@ -12,6 +12,7 @@ import (
 
 	_ "github.com/jackc/pgx/v5/stdlib" // registers the "pgx" driver
 
+	"github.com/Ben-guanzhi/dbcore"
 	"github.com/Ben-guanzhi/dbcore/postgres"
 	"github.com/Ben-guanzhi/dbcore/sqltext"
 
@@ -94,6 +95,9 @@ func (pgDialect) ListColumns(db *sql.DB, table string) ([]proto.ColumnInfo, erro
 	}
 	return out, nil
 }
+
+// PageDialect supplies PostgreSQL's dialect for structured browse.
+func (pgDialect) PageDialect() dbcore.Dialect { return postgres.PostgresDialect{} }
 
 func (pgDialect) BrowseSQL(table string, limit int) string {
 	return fmt.Sprintf("SELECT * FROM %s LIMIT %d", quotePG(table), limit)

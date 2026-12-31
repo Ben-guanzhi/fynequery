@@ -29,16 +29,25 @@ go build -trimpath -ldflags $ldflags -o dist\fynequery.exe .
 if ($LASTEXITCODE -ne 0) { throw 'main build failed' }
 
 $plugins = @(
-    @{ Name = 'fq-plugin-postgres.exe'; Dir = 'plugins\postgres' },
-    @{ Name = 'fq-plugin-mssql.exe';    Dir = 'plugins\mssql' },
-    @{ Name = 'fq-plugin-oracle.exe';   Dir = 'plugins\oracle' },
-    @{ Name = 'fq-plugin-sqlite.exe';   Dir = 'plugins\sqlite' }
+    @{ Name = 'fq-plugin-postgres.exe'; Dir = 'plugins\postgres'; Code = 'postgres'; Caps = @('browse.page','meta.slot','tx','create.db') },
+    @{ Name = 'fq-plugin-mssql.exe';    Dir = 'plugins\mssql';    Code = 'mssql';    Caps = @('browse.page','meta.slot','tx','create.db') },
+    @{ Name = 'fq-plugin-oracle.exe';   Dir = 'plugins\oracle';   Code = 'oracle';   Caps = @('browse.page','meta.slot','tx','create.db.unsupported') },
+    @{ Name = 'fq-plugin-sqlite.exe';   Dir = 'plugins\sqlite';   Code = 'sqlite';   Caps = @('browse.page','meta.slot','tx','create.db') }
 )
 foreach ($p in $plugins) {
     Write-Host "== $($p.Name) ==" -ForegroundColor Cyan
     go build -trimpath -ldflags '-s -w' -o "dist\plugins\$($p.Name)" ".\$($p.Dir -replace '\\','/')"
     if ($LASTEXITCODE -ne 0) { throw "$($p.Name) build failed" }
 }
+
+# P7 trust chain: manifest.json records each plugin's code/version/capabilities
+# and the executable's SHA-256. The host fails closed without a matching entry.
+$entries = foreach ($p in $plugins) {
+    $hash = (Get-FileHash -Algorithm SHA256 -Path "dist\plugins\$($p.Name)").Hash.ToLower()
+    [ordered]@{ code = $p.Code; version = '1.0.0'; capabilities = $p.Caps; sha256 = $hash }
+}
+ConvertTo-Json -InputObject @{ plugins = @($entries) } -Depth 4 |
+    Set-Content -Encoding utf8 -Path 'dist\plugins\manifest.json'
 
 Write-Host ''
 Write-Host 'Build complete:' -ForegroundColor Green

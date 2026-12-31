@@ -53,7 +53,7 @@ func redisCtx() (context.Context, context.CancelFunc) {
 type redisDialer struct{}
 
 func (redisDialer) Info() DriverInfo {
-	return DriverInfo{Code: "redis", Name: "Redis", Version: "builtin", DefaultPort: redisDefaultPort}
+	return DriverInfo{Code: "redis", Name: "Redis", Version: "builtin", DefaultPort: redisDefaultPort, KV: true}
 }
 
 func (redisDialer) Connect(p proto.ConnectParams) (Session, error) {
@@ -482,7 +482,11 @@ func (s *redisSession) DeleteValue(edit ValueEdit) error {
 	return nil
 }
 
-func (s *redisSession) Browse(table string, limit int) (proto.QueryResult, error) {
+func (s *redisSession) Browse(opts BrowseOptions) (proto.QueryResult, error) {
+	table, limit := opts.Table, opts.Limit
+	if opts.Offset != 0 || len(opts.Filter) > 0 || len(opts.Sort) > 0 || opts.Schema != "" || strings.TrimSpace(opts.Where) != "" {
+		return proto.QueryResult{}, fmt.Errorf("%w: redis key browse does not support offset, schema, filter or sort", dbcore.ErrNotSupported)
+	}
 	start := time.Now()
 	valCtx, cancel := redisCtx()
 	defer cancel()
@@ -762,7 +766,7 @@ func (s *redisSession) BrowseValuePage(table string, cursor string, limit int) (
 	}
 	pr, ok := dbcore.AsKeyPageReader(s.kv)
 	if !ok {
-		res, err := s.Browse(table, limit)
+		res, err := s.Browse(BrowseOptions{Table: table, Limit: limit})
 		return res, nil, "", false, err
 	}
 	ctx, cancel := redisCtx()
@@ -774,7 +778,7 @@ func (s *redisSession) BrowseValuePage(table string, cursor string, limit int) (
 	}
 	if kind == dbcore.RedisStr {
 		// A string is one cell: the bounded read is its page.
-		res, err := s.Browse(table, limit)
+		res, err := s.Browse(BrowseOptions{Table: table, Limit: limit})
 		return res, nil, "", false, err
 	}
 	value, next, err := redisValueWindow(ctx, pr, table, kind, cursor, limit)

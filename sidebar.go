@@ -9,6 +9,7 @@ import (
 	"image/color"
 	"sort"
 	"strings"
+	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
@@ -205,14 +206,70 @@ func (s *sidebar) setInventory(objs []TableInfo, database string) {
 	s.Refresh()
 }
 
-// appendHistory records one executed statement for the History pane.
+// appendHistory records one user-executed statement for the History pane.
+// App-initiated statements (catalog refreshes, probes, background jobs) must
+// call appendHistorySource with their real source (e.g. "app") so they never
+// enter user recall.
 func (s *sidebar) appendHistory(sqlText, conn string) {
-	s.history = append(s.history, historyRec{Stmt: sqlText, Conn: conn})
+	s.appendHistorySource(sqlText, conn, commandHistorySourceUser)
+}
+
+// appendHistorySource records a statement only when source is the user source.
+// It appends a single JSONL line on disk; only when the cap trims old entries
+// does it fall back to a whole-file atomic rewrite.
+func (s *sidebar) appendHistorySource(sqlText, conn, source string) {
+	s.appendHistoryRun(sqlText, conn, source, 0, nil)
+}
+
+// appendHistoryRun records one finished run with timing and failure detail.
+// Non-user sources are dropped before touching memory or disk. Failed runs
+// carry Error so the history pane can badge them and the user can recall and
+// fix the statement.
+func (s *sidebar) appendHistoryRun(sqlText, conn, source string, durationMS int64, runErr error) {
+	if !isUserHistorySource(source) {
+		return
+	}
+	rec := historyRec{Stmt: sqlText, Conn: conn, Source: commandHistorySourceUser,
+		TS: time.Now().UnixMilli(), DurationMS: durationMS}
+	if runErr != nil {
+		msg := strings.Join(strings.Fields(runErr.Error()), " ")
+		if len(msg) > 200 {
+			msg = msg[:200] + "…"
+		}
+		rec.Error = msg
+	}
+	s.history = append(s.history, rec)
+	trimmed := false
 	if len(s.history) > maxCommandHistory {
 		// 有界: 最老的先丢弃,文件与内存都不会无限膨胀。
 		s.history = s.history[len(s.history)-maxCommandHistory:]
+		trimmed = true
 	}
-	s.persistHistory()
+	path := commandHistoryPath()
+	s.histW.mu.Lock()
+	s.histW.gen++
+	gen := s.histW.gen
+	s.histW.mu.Unlock()
+	s.histW.wg.Add(1)
+	if trimmed {
+		entries := append([]historyRec(nil), s.history...)
+		safeGo("cmdhistory-rewrite", func() {
+			defer s.histW.wg.Done()
+			s.histW.mu.Lock()
+			defer s.histW.mu.Unlock()
+			if gen != s.histW.gen {
+				return
+			}
+			_ = saveCommandHistory(path, entries)
+		})
+	} else {
+		safeGo("cmdhistory-append", func() {
+			defer s.histW.wg.Done()
+			s.histW.mu.Lock()
+			defer s.histW.mu.Unlock()
+			_ = appendCommandHistory(path, rec)
+		})
+	}
 	s.Refresh()
 }
 
@@ -764,6 +821,9 @@ func (b *sidebarBody) CreateRenderer() fyne.WidgetRenderer {
 			mark := ""
 			if rec.Fav {
 				mark = "★ "
+			}
+			if rec.Error != "" {
+				mark += "✗ "
 			}
 			if rec.Conn != "" {
 				lbl.SetText(mark + "[" + rec.Conn + "] " + stmtText)

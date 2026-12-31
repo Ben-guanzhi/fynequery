@@ -24,6 +24,10 @@ type DriverInfo struct {
 	Version     string `json:"version"`
 	DefaultPort string `json:"defaultPort"`
 	Plugin      bool   `json:"plugin"` // served by an external plugin process
+	// KV marks a key/value store (keys, not relational tables). The workspace
+	// reads it only before a live session exists; once connected, the
+	// session's own capability table (db.Capabilities) is authoritative.
+	KV bool `json:"kv,omitempty"`
 }
 
 // Dialer opens sessions for one database type.
@@ -41,7 +45,7 @@ type Session interface {
 	Columns(table string) ([]proto.ColumnInfo, error)
 	Query(sqlText string, maxRows int) (proto.QueryResult, error)
 	// Browse returns the first rows of a table (dialect-specific paging).
-	Browse(table string, limit int) (proto.QueryResult, error)
+	Browse(opts BrowseOptions) (proto.QueryResult, error)
 	Close()
 }
 
@@ -107,9 +111,12 @@ type DatabaseCreator interface {
 	CreateDatabase(name string, opts map[string]string) error
 }
 
-// CanCreateDatabase reports whether a session can create databases.
+// CanCreateDatabase reports whether a session can create databases. It goes
+// through AsDatabaseCreator so decorators (pool / SSH capabilityWrapper, which
+// always declare the forwarding method) and feature-aware sessions report the
+// inner session's real capability.
 func CanCreateDatabase(s Session) bool {
-	_, ok := s.(DatabaseCreator)
+	_, ok := AsDatabaseCreator(s)
 	return ok
 }
 
@@ -319,4 +326,12 @@ func DefaultPort(code string) string {
 		return d.Info().DefaultPort
 	}
 	return ""
+}
+
+// IsKVDriver reports whether the registered driver metadata declares a
+// key/value store. It answers only the pre-session chrome question; a live
+// session's capabilities come from Capabilities instead.
+func IsKVDriver(code string) bool {
+	d, ok := Driver(code)
+	return ok && d.Info().KV
 }

@@ -1,4 +1,4 @@
-package main
+package connstore
 
 // Unit tests for Connection.fingerprint: the session-pool key must not embed
 // the password and must not be forgeable by values that contain the separator.
@@ -10,17 +10,17 @@ import (
 
 func TestFingerprintDoesNotEmbedPassword(t *testing.T) {
 	c := Connection{Driver: "mysql", Host: "h", Port: "3306", User: "u", Database: "d", Password: "s3cret"}
-	fp := c.fingerprint()
+	fp := c.Fingerprint()
 	if strings.Contains(fp, "s3cret") {
 		t.Fatalf("fingerprint leaked the plaintext password: %q", fp)
 	}
 	// Same password still maps to the same session; a different one must not.
-	if other := c.fingerprint(); other != fp {
+	if other := c.Fingerprint(); other != fp {
 		t.Fatalf("fingerprint is not deterministic: %q vs %q", fp, other)
 	}
 	c2 := c
 	c2.Password = "different"
-	if c2.fingerprint() == fp {
+	if c2.Fingerprint() == fp {
 		t.Fatal("a changed password must produce a different fingerprint")
 	}
 }
@@ -30,14 +30,14 @@ func TestFingerprintLengthPrefixedAgainstCollision(t *testing.T) {
 	// join to the same string.
 	a := Connection{Driver: "mysql", Host: "h", Port: "1", User: "a|b", Database: "c"}
 	b := Connection{Driver: "mysql", Host: "h", Port: "1", User: "a", Database: "b|c"}
-	if a.fingerprint() == b.fingerprint() {
+	if a.Fingerprint() == b.Fingerprint() {
 		t.Fatal("values containing the separator must not collide")
 	}
 }
 
 func TestFingerprintDistinguishesEveryField(t *testing.T) {
 	base := Connection{Driver: "mysql", Host: "h", Port: "3306", User: "u", Database: "d", Password: "p"}
-	ref := base.fingerprint()
+	ref := base.Fingerprint()
 	mutations := []func(*Connection){
 		func(c *Connection) { c.Driver = "postgres" },
 		func(c *Connection) { c.Host = "other" },
@@ -54,7 +54,7 @@ func TestFingerprintDistinguishesEveryField(t *testing.T) {
 	for i, mutate := range mutations {
 		c := base
 		mutate(&c)
-		if c.fingerprint() == ref {
+		if c.Fingerprint() == ref {
 			t.Errorf("mutation %d did not change the fingerprint", i)
 		}
 	}

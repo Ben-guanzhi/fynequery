@@ -22,8 +22,19 @@ const (
 	MethodTables   = "tables"
 	MethodColumns  = "columns"
 	MethodQuery    = "query"
-	MethodBrowse   = "browse"
-	MethodCreateDB = "createDatabase"
+	MethodBrowse = "browse"
+	// MethodBrowsePage is the structured-page browse (Schema, Offset, Where,
+	// Filter, Sort). It is additive: a plugin built before it answers
+	// ERR_NOT_SUPPORTED ("unknown method") instead of silently ignoring Offset.
+	MethodBrowsePage = "browsePage"
+	MethodCreateDB   = "createDatabase"
+	// Metadata slot methods give catalog reads (tables/columns/metrics) their
+	// own database connection so a long user query or an open manual
+	// transaction on the primary connection never blocks catalog refresh or
+	// mixes with uncommitted DDL. Additive: older plugins answer
+	// ERR_NOT_SUPPORTED and the host falls back to the primary connID.
+	MethodOpenMetaSlot  = "openMetaSlot"
+	MethodCloseMetaSlot = "closeMetaSlot"
 
 	// DML methods let the host edit rows through a plugin the same way the
 	// built-in MySQL driver can. They are additive: deployed plugins that

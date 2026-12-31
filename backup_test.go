@@ -2,24 +2,38 @@ package main
 
 import (
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Ben-guanzhi/dbcore/sqltext"
 
+	"fynequery/db"
 	"fynequery/internal/sqlscan"
 	"fynequery/proto"
 )
 
+var fakeBrowseMu sync.Mutex
+
 type fakeSession struct {
 	ran      []string
 	streamed []string
+	browsed  []db.BrowseOptions
 }
 
 func (f *fakeSession) Server() string                             { return "fake" }
 func (f *fakeSession) Tables() ([]proto.ObjectInfo, error)        { return nil, nil }
 func (f *fakeSession) Columns(string) ([]proto.ColumnInfo, error) { return nil, nil }
-func (f *fakeSession) Browse(string, int) (proto.QueryResult, error) {
+func (f *fakeSession) Browse(o db.BrowseOptions) (proto.QueryResult, error) {
+	fakeBrowseMu.Lock()
+	f.browsed = append(f.browsed, o)
+	fakeBrowseMu.Unlock()
 	return proto.QueryResult{}, nil
+}
+
+func (f *fakeSession) browseCalls() []db.BrowseOptions {
+	fakeBrowseMu.Lock()
+	defer fakeBrowseMu.Unlock()
+	return append([]db.BrowseOptions(nil), f.browsed...)
 }
 func (f *fakeSession) Close() {}
 
@@ -188,7 +202,7 @@ type nonStreamSession struct {
 func (f *nonStreamSession) Server() string                             { return "fake" }
 func (f *nonStreamSession) Tables() ([]proto.ObjectInfo, error)        { return nil, nil }
 func (f *nonStreamSession) Columns(string) ([]proto.ColumnInfo, error) { return nil, nil }
-func (f *nonStreamSession) Browse(string, int) (proto.QueryResult, error) {
+func (f *nonStreamSession) Browse(db.BrowseOptions) (proto.QueryResult, error) {
 	return proto.QueryResult{}, nil
 }
 func (f *nonStreamSession) Close() {}

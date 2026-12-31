@@ -81,3 +81,46 @@ func TestExtentWidgetReportsFullScrollHeight(t *testing.T) {
 		t.Fatalf("content MinSize height = %v, want 5600", got)
 	}
 }
+
+// TestOffscreenRowSelectionCopyAndEdit guards the virtual-grid contract
+// highlighted by Antares SQL's test:grid-scrolling: selection, clipboard copy
+// and cell-edit values must address the data row by index even when no pooled
+// row widget is on screen for it. Pooled widgets are recycled, not the source
+// of truth.
+func TestOffscreenRowSelectionCopyAndEdit(t *testing.T) {
+	data := emptyTableData()
+	data.Cols = []ColumnInfo{{Name: "id"}, {Name: "name"}}
+	for i := 0; i < 200; i++ {
+		v, n := itoa(i), "row "+itoa(i)
+		data.Rows = append(data.Rows, []*string{&v, &n})
+	}
+	tbl := newDataTable(data, nil)
+
+	// Row 170 is far outside any rendered window; selecting it must keep the
+	// logical selection even with no pooled row widgets attached.
+	tbl.selectCell(170, 1)
+	if tbl.selRow != 170 || tbl.selCol != 1 {
+		t.Fatalf("selection = (%d,%d), want (170,1)", tbl.selRow, tbl.selCol)
+	}
+	got := cellPlain(rowValues(tbl, tbl.selRow), tbl.selCol)
+	if got != "row 170" {
+		t.Fatalf("offscreen copy = %q, want %q", got, "row 170")
+	}
+
+	// A pending edit on an offscreen row applies to the data row, not to a
+	// recycled row widget's cached text.
+	edited := "edited 170"
+	tbl.setCell(170, 1, &edited)
+	if got := cellPlain(rowValues(tbl, 170), 1); got != "edited 170" {
+		t.Fatalf("offscreen edited value = %q, want %q", got, "edited 170")
+	}
+	if got := cellPlain(rowValues(tbl, 169), 1); got != "row 169" {
+		t.Fatalf("neighbouring row changed: %q", got)
+	}
+
+	// Scrolling the virtual window from row 0 to row 170 clamps to pool size
+	// and never loses the selection or edit.
+	if f, l := visibleWindow(170*20, 400, 20, len(data.Rows), virtualBuffer); f > tbl.selRow || l < tbl.selRow {
+		t.Fatalf("visible window (%d,%d) does not cover selected row 170", f, l)
+	}
+}

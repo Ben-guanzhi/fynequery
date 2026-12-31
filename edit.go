@@ -424,6 +424,9 @@ func (ws *workspace) toggleEditMode() {
 			"键/值连接不使用编辑模式：双击值单元格，或点击右侧详情里的值，即可直接写入。")
 		return
 	}
+	if sess := ws.liveSession(); sess != nil && !db.Capabilities(sess).Edit {
+		return
+	}
 	if !ws.grid.hasPK() {
 		showInfo(ws.window, "Edit",
 			"This table has no primary key, so rows cannot be identified for editing.")
@@ -1117,6 +1120,7 @@ func (ws *workspace) writeKVDelete(d db.ValueDeleter, edit db.ValueEdit) {
 			}
 			ws.logf("已删除 %s 的 %s=%s", edit.Key, edit.Identity, edit.ID)
 			if gone {
+				ws.invalidateCatalogObject(edit.Key)
 				ws.closeDataTabNamed(edit.Key)
 				ws.loadInventory()
 				return

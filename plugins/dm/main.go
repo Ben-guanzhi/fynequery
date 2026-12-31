@@ -15,6 +15,7 @@ import (
 	"github.com/Ben-guanzhi/dbcore/dm"
 	"github.com/Ben-guanzhi/dbcore/sqltext"
 
+	"fynequery/internal/sqlkit"
 	"fynequery/plugins/internal/pluginkit"
 	"fynequery/proto"
 )
@@ -83,6 +84,13 @@ func (dmDialect) ListColumns(db *sql.DB, table string) ([]proto.ColumnInfo, erro
 		out = append(out, col)
 	}
 	return out, nil
+}
+
+// PageDialect supplies DM8's paging/quoting dialect for structured browse.
+// DM8Dialect wraps Oracle's dialect with ROWNUM-based LimitOffset because DM's
+// Oracle mode has no LIMIT/OFFSET-FETCH.
+func (dmDialect) PageDialect() dbcore.Dialect {
+	return sqlkit.NewDM8Dialect(dm.DMDialect{})
 }
 
 func (dmDialect) BrowseSQL(table string, limit int) string {

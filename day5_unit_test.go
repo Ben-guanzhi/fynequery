@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"fyne.io/fyne/v2"
+
+	"fynequery/internal/connstore"
 )
 
 // ---- safe mode ----------------------------------------------------------------
@@ -114,25 +116,25 @@ func TestTruncateForDialog(t *testing.T) {
 // ---- keyring ------------------------------------------------------------------
 
 func TestKeyringRoundTrip(t *testing.T) {
-	if !keyringAvailable() {
+	if !connstore.KeyringAvailable() {
 		t.Skip("OS keyring not available on this platform")
 	}
 	name := "fynequery-unit-test"
-	if err := keyringSet(name, "s3cret-值"); err != nil {
+	if err := connstore.KeyringSet(name, "s3cret-值"); err != nil {
 		t.Fatalf("keyringSet: %v", err)
 	}
-	defer keyringDelete(name)
-	got, ok := keyringGet(name)
+	defer connstore.KeyringDelete(name)
+	got, ok := connstore.KeyringGet(name)
 	if !ok {
 		t.Fatal("keyringGet: entry not found after set")
 	}
 	if got != "s3cret-值" {
 		t.Errorf("keyringGet = %q, want %q", got, "s3cret-值")
 	}
-	if err := keyringDelete(name); err != nil {
+	if err := connstore.KeyringDelete(name); err != nil {
 		t.Fatalf("keyringDelete: %v", err)
 	}
-	if _, ok := keyringGet(name); ok {
+	if _, ok := connstore.KeyringGet(name); ok {
 		t.Error("reading a deleted entry should fail")
 	}
 }

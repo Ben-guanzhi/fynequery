@@ -9,6 +9,8 @@ import (
 	"log"
 	"os"
 	"sync"
+
+	"github.com/Ben-guanzhi/dbcore"
 )
 
 // Handler implements the plugin side of the protocol. Each method returns a
@@ -122,6 +124,7 @@ func serve(h Handler, banner Banner, r io.Reader, w io.Writer) error {
 			result, err := dispatchSafe(h, req)
 			if err != nil {
 				res.Error = err.Error()
+				res.Code = errorCode(err)
 			} else {
 				b, jerr := json.Marshal(result)
 				if jerr != nil {
@@ -198,6 +201,7 @@ var dispatchTable = map[string]func(Handler, json.RawMessage) (any, error){
 	MethodColumns:    func(h Handler, p json.RawMessage) (any, error) { return call(h, p, h.Columns) },
 	MethodQuery:      func(h Handler, p json.RawMessage) (any, error) { return call(h, p, h.Query) },
 	MethodBrowse:     func(h Handler, p json.RawMessage) (any, error) { return call(h, p, h.Browse) },
+	MethodBrowsePage: func(h Handler, p json.RawMessage) (any, error) { return call(h, p, h.Browse) },
 	MethodCreateDB:   func(h Handler, p json.RawMessage) (any, error) { return callVoid(h, p, h.CreateDatabase) },
 	MethodUpdate:     func(h Handler, p json.RawMessage) (any, error) { return call(h, p, h.Update) },
 	MethodInsert:     func(h Handler, p json.RawMessage) (any, error) { return call(h, p, h.Insert) },
@@ -210,11 +214,52 @@ var dispatchTable = map[string]func(Handler, json.RawMessage) (any, error){
 	MethodCancel:     func(h Handler, p json.RawMessage) (any, error) { return callVoid(h, p, h.Cancel) },
 }
 
+// optionalDispatchTable holds methods not on the base Handler interface so
+// older custom handlers (and fake handlers in tests) compile unchanged and
+// answer ERR_NOT_SUPPORTED when they do not implement the optional interface.
+type MetaSlotHandler interface {
+	OpenMetaSlot(p OpenMetaSlotParams) (OpenResult, error)
+	CloseMetaSlot(p CloseMetaSlotParams) error
+}
+
+func init() {
+	dispatchTable[MethodOpenMetaSlot] = func(h Handler, p json.RawMessage) (any, error) {
+		ms, ok := h.(MetaSlotHandler)
+		if !ok {
+			return nil, fmt.Errorf("%w: %s (openMetaSlot unsupported by handler)", dbcore.ErrNotSupported, errUnknownMethod)
+		}
+		return call(h, p, ms.OpenMetaSlot)
+	}
+	dispatchTable[MethodCloseMetaSlot] = func(h Handler, p json.RawMessage) (any, error) {
+		ms, ok := h.(MetaSlotHandler)
+		if !ok {
+			return nil, fmt.Errorf("%w: %s (closeMetaSlot unsupported by handler)", dbcore.ErrNotSupported, errUnknownMethod)
+		}
+		return callVoid(h, p, ms.CloseMetaSlot)
+	}
+}
+
+// errUnknownMethod marks a method name this binary does not serve, so
+// errorCode can tag it ERR_NOT_SUPPORTED on the wire while the message keeps
+// the "unknown method" wording older hosts and fallback loops look for.
+var errUnknownMethod = errors.New("unknown method")
+
 func dispatch(h Handler, req Request) (interface{}, error) {
 	if fn, ok := dispatchTable[req.Method]; ok {
 		return fn(h, req.Params)
 	}
-	return nil, fmt.Errorf("unknown method %q", req.Method)
+	return nil, fmt.Errorf("%w %q", errUnknownMethod, req.Method)
+}
+
+// errorCode maps handler and dispatch errors onto dbcore's stable wire codes.
+func errorCode(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, dbcore.ErrNotSupported) || errors.Is(err, errUnknownMethod) {
+		return dbcore.ErrCodeNotSupported
+	}
+	return ""
 }
 
 // serveStream runs a MethodQueryStream request: it writes one Response frame
@@ -235,7 +280,7 @@ func serveStream(h Handler, req Request, w io.Writer) {
 	}
 	final, err := queryStreamSafe(h, p, emit)
 	if err != nil {
-		_ = writeLine(w, Response{ID: req.ID, Error: err.Error(), Done: true})
+		_ = writeLine(w, Response{ID: req.ID, Error: err.Error(), Code: errorCode(err), Done: true})
 		return
 	}
 	b, err := json.Marshal(final)

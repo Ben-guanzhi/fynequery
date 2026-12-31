@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"fynequery/proto"
 	"time"
+
+	"github.com/Ben-guanzhi/dbcore"
 )
 
 // unwrapper is implemented by every Session decorator (tunnel, pool, …) so the
@@ -65,10 +67,28 @@ func AsCanceller(s Session) (Canceller, bool) { return asCapability[Canceller](s
 func AsRebuildObserver(s Session) (RebuildObserver, bool) { return asCapability[RebuildObserver](s) }
 
 // AsDatabaseCreator reports whether s can create a database.
-func AsDatabaseCreator(s Session) (DatabaseCreator, bool) { return asCapability[DatabaseCreator](s) }
+func AsDatabaseCreator(s Session) (DatabaseCreator, bool) {
+	c, ok := asCapability[DatabaseCreator](s)
+	if !ok {
+		return nil, false
+	}
+	if fc, ok := asCapability[createDBCapabilitySource](s); ok && !fc.supportsCreateDatabase() {
+		return nil, false
+	}
+	return c, true
+}
 
 // AsTransactional reports whether s supports a manual transaction.
-func AsTransactional(s Session) (Transactional, bool) { return asCapability[Transactional](s) }
+func AsTransactional(s Session) (Transactional, bool) {
+	t, ok := asCapability[Transactional](s)
+	if !ok {
+		return nil, false
+	}
+	if ft, ok := asCapability[txCapabilitySource](s); ok && !ft.supportsTransactions() {
+		return nil, false
+	}
+	return t, true
+}
 
 // AsStreamer reports whether s can stream query results incrementally.
 func AsStreamer(s Session) (Streamer, bool) { return asCapability[Streamer](s) }
@@ -262,5 +282,5 @@ func (w *capabilityWrapper) Metrics() ([]proto.Metric, error) {
 // errUnsupported is returned when a wrapped session is asked to perform a
 // capability its inner session does not implement.
 func errUnsupported(what string) error {
-	return fmt.Errorf("this connection does not support %s", what)
+	return fmt.Errorf("%w: this connection does not support %s", dbcore.ErrNotSupported, what)
 }

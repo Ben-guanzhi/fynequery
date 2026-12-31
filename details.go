@@ -553,7 +553,7 @@ func fetchIndexes(sess db.Session, database, table string) *TableData {
 	if sess == nil || database == "" {
 		return nil
 	}
-	lister, ok := sess.(db.IndexLister)
+	lister, ok := db.AsIndexLister(sess)
 	if !ok {
 		return nil
 	}

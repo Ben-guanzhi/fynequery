@@ -70,9 +70,13 @@ const KernelProtocolName = plugindriver.ProtocolName
 func AcceptsBanner(banner Banner) error {
 	switch banner.Proto {
 	case ProtocolName, LegacyProtocolName:
-		return nil
+	default:
+		return fmt.Errorf("plugin speaks %q, want %q", banner.Proto, ProtocolName)
 	}
-	return fmt.Errorf("plugin speaks %q, want %q", banner.Proto, ProtocolName)
+	if banner.Version != ProtocolVersion {
+		return fmt.Errorf("plugin protocol version %d, this host speaks %d", banner.Version, ProtocolVersion)
+	}
+	return nil
 }
 
 // KernelBanner builds the banner a plugin writes. It names the kernel protocol
@@ -193,14 +197,38 @@ type (
 		Metrics []Metric `json:"metrics"`
 	}
 
-	// MetaResult answers the meta call.
+	// MetaResult answers the meta call. Features lists additive capabilities
+	// beyond the baseline protocol (e.g. FeatureBrowsePage); absent fields keep
+	// older plugins decoding cleanly.
 	MetaResult struct {
-		Code        string `json:"code"`
-		Name        string `json:"name"`
-		Version     string `json:"version"`
-		DefaultPort string `json:"defaultPort"`
+		Code        string   `json:"code"`
+		Name        string   `json:"name"`
+		Version     string   `json:"version"`
+		DefaultPort string   `json:"defaultPort"`
+		Features    []string `json:"features,omitempty"`
 	}
 )
+
+// FeatureBrowsePage advertises support for MethodBrowsePage with Schema,
+// Offset, Sort and parameterized Where/Filter pushdown.
+const FeatureBrowsePage = "browse.page"
+
+// FeatureMetaSlot advertises support for MethodOpenMetaSlot and
+// MethodCloseMetaSlot (dedicated metadata connection per session).
+const FeatureMetaSlot = "meta.slot"
+
+// FeatureTransactions advertises support for the baseline transaction methods
+// (txBegin / txCommit / txRollback). Declared by pluginkit.
+const FeatureTransactions = "tx"
+
+// FeatureCreateDB advertises in-app CreateDatabase support.
+const FeatureCreateDB = "create.db"
+
+// FeatureCreateDBUnsupported is an explicit negative declaration: a dialect
+// that cannot create a database from a client session (e.g. Oracle, which
+// requires DBCA/DBA tooling) sets this so the host hides the create-database
+// entry. Older plugins lacking both flags stay permissive (try and report).
+const FeatureCreateDBUnsupported = "create.db.unsupported"
 
 // The parameter payloads keep the fynequery shape.
 type (
@@ -237,18 +265,23 @@ type (
 		MaxRows int    `json:"maxRows"`
 	}
 
-	// BrowseParams fetches the first rows of one table.
+	// BrowseParams fetches one page of rows from one table. Page offsets,
+	// filtering and sorting are pushed down to the plugin's dialect so the
+	// host never concatenates engine-specific pagination SQL itself.
 	//
-	// Filter, Sort and After mirror the kernel's TableRowsRequest so the plugin
-	// can apply them. A plugin whose dialect cannot honour them returns
-	// ERR_NOT_SUPPORTED rather than silently returning unfiltered rows.
+	// Filter, Sort and After mirror the kernel's TableRowsRequest. Where is the
+	// optional raw WHERE body (without the leading WHERE keyword), kept as an
+	// escape hatch for filter expressions FilterArg cannot express.
 	BrowseParams struct {
 		ConnID string        `json:"connId"`
 		Table  string        `json:"table"`
+		Schema string        `json:"schema,omitempty"`
 		Limit  int           `json:"limit"`
+		Offset int           `json:"offset,omitempty"`
 		Filter []FilterArg   `json:"filter,omitempty"`
 		Sort   []SortArg     `json:"sort,omitempty"`
 		After  []CellPayload `json:"after,omitempty"`
+		Where  string        `json:"where,omitempty"`
 	}
 
 	// CreateDBParams creates a new database/schema on the server.
@@ -300,6 +333,22 @@ type (
 
 	// MetricsParams asks for a connection's server metrics.
 	MetricsParams struct {
+		ConnID string `json:"connId"`
+	}
+
+	// OpenMetaSlotParams asks the plugin to open (or return the existing)
+	// metadata-only connection belonging to primary ConnID. CatalogVersion is
+	// an opaque generation tag: a non-empty value different from the slot's
+	// stored version retires the stale slot and opens a fresh one.
+	OpenMetaSlotParams struct {
+		ConnID         string `json:"connId"`
+		CatalogVersion string `json:"catalogVersion,omitempty"`
+	}
+
+	// CloseMetaSlotParams closes a metadata slot by its slot ConnID. Plugins
+	// refuse non-slot ConnIDs so closing a stale slot can never drop a user's
+	// primary connection.
+	CloseMetaSlotParams struct {
 		ConnID string `json:"connId"`
 	}
 )

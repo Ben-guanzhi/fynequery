@@ -12,6 +12,7 @@ package db
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -49,12 +50,32 @@ func DiscoverPlugins(dir string) {
 		if err != nil {
 			continue
 		}
+		manifests, merr := loadPluginManifest(d)
+		if merr != nil {
+			logf("pluginhost: %s rejected: %v", d, merr)
+		}
+		byCode := make(map[string]pluginManifestEntry, len(manifests))
+		for _, m := range manifests {
+			byCode[m.Code] = m
+		}
 		for _, e := range entries {
 			if e.IsDir() || !isPluginFile(e.Name()) {
 				continue
 			}
 			code := pluginCode(e.Name())
 			if code == "" {
+				continue
+			}
+			// P7 trust chain: registration needs a static manifest entry whose
+			// SHA-256 matches the executable bytes; anything else fails closed
+			// (no process starts).
+			m, ok := byCode[code]
+			if !ok {
+				logf("pluginhost: %s rejected: no manifest entry for %s", e.Name(), code)
+				continue
+			}
+			if err := verifyFileSHA256(filepath.Join(d, e.Name()), m.SHA256); err != nil {
+				logf("pluginhost: %s rejected: %v", e.Name(), err)
 				continue
 			}
 			// The first file naming a code wins, matching the old
@@ -64,10 +85,15 @@ func DiscoverPlugins(dir string) {
 				continue
 			}
 			seen[code] = true
+			info := lazyDriverInfo(code)
+			if m.Version != "" {
+				info.Version = m.Version
+			}
 			proc := &pluginProc{
-				info: lazyDriverInfo(code),
-				exe:  filepath.Join(d, e.Name()),
-				dir:  d,
+				info:     info,
+				features: append([]string(nil), (*m.Capabilities)...),
+				exe:      filepath.Join(d, e.Name()),
+				dir:      d,
 			}
 			procsMu.Lock()
 			procs = append(procs, proc)
@@ -201,8 +227,9 @@ var (
 // never costs a process. The session surface (this file's remoteSession) goes
 // through ensure.
 type pluginProc struct {
-	info DriverInfo
-	exe  string
+	info     DriverInfo
+	features []string
+	exe      string
 	// dir is the directory this process was discovered from. UndiscoverPlugins
 	// uses it to find and withdraw registrations made by a previous scan.
 	dir string
@@ -258,6 +285,9 @@ func (p *pluginProc) unref() {
 // startPlugin launches the plugin process, completes the banner handshake and
 // fetches the plugin's meta call. It is the lazy path's one expensive step.
 func startPlugin(exe string) (*plugindriver.ConnDriver, proto.MetaResult, error) {
+	if err := verifyPluginManifest(exe); err != nil {
+		return nil, proto.MetaResult{}, err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	conn, err := plugindriver.StartConnWithOpts(ctx, exe, nil, plugindriver.StartOpts{
@@ -291,6 +321,24 @@ func startPlugin(exe string) (*plugindriver.ConnDriver, proto.MetaResult, error)
 // each querying) without overwhelming a single-threaded plugin.
 const pluginMaxConcurrentCalls = 8
 
+// verifyPluginManifest re-checks the executable's SHA-256 against its
+// directory's manifest.json right before spawn: the bytes may have changed
+// after discovery.
+func verifyPluginManifest(exe string) error {
+	dir := filepath.Dir(exe)
+	code := pluginCode(filepath.Base(exe))
+	manifests, err := loadPluginManifest(dir)
+	if err != nil {
+		return fmt.Errorf("%s: manifest: %w", filepath.Base(exe), err)
+	}
+	for _, m := range manifests {
+		if m.Code == code {
+			return verifyFileSHA256(exe, m.SHA256)
+		}
+	}
+	return fmt.Errorf("%s: no manifest entry for %s", filepath.Base(exe), code)
+}
+
 // spawnPlugin starts a plugin immediately (the lazy path's helper, and what
 // the tests use): the process runs from now, with the meta call's authoritative
 // info.
@@ -309,6 +357,7 @@ func spawnPlugin(exe string) (*pluginProc, error) {
 		},
 		exe:      exe,
 		conn:     conn,
+		features: meta.Features,
 		callGate: make(chan struct{}, pluginMaxConcurrentCalls),
 	}, nil
 }
@@ -356,6 +405,7 @@ func (p *pluginProc) ensure() (*plugindriver.ConnDriver, error) {
 	if meta.DefaultPort != "" {
 		p.info.DefaultPort = meta.DefaultPort
 	}
+	p.features = append([]string(nil), meta.Features...)
 	// Lazy discovery constructs pluginProc without a callGate (only the test
 	// helper spawnPlugin set one): a nil channel in call/callStream's select
 	// blocked forever, so every call died at its context deadline instead of
@@ -435,7 +485,23 @@ func (p *pluginProc) call(ctx context.Context, method string, params, result int
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	return conn.Call(ctx, method, params, result)
+	return normalizePluginErr(conn.Call(ctx, method, params, result))
+}
+
+// normalizePluginErr maps a legacy plugin's plain "unknown method" text onto
+// dbcore.ErrNotSupported at the RPC boundary, so callers above it only ever
+// match the sentinel (errors.Is) and never error strings. Newer plugins set
+// Response.Code = ERR_NOT_SUPPORTED and plugindriver already wraps the
+// sentinel for those. The original message is preserved (including the
+// "unknown method" wording) so legacy fallback heuristics and logs still read.
+func normalizePluginErr(err error) error {
+	if err == nil || errors.Is(err, dbcore.ErrNotSupported) {
+		return err
+	}
+	if strings.Contains(err.Error(), "unknown method") {
+		return fmt.Errorf("%w: %s", dbcore.ErrNotSupported, err.Error())
+	}
+	return err
 }
 
 // callUngated bypasses callGate, for the cancel request only. The gate's slots
@@ -451,7 +517,7 @@ func (p *pluginProc) callUngated(ctx context.Context, method string, params, res
 	if err != nil {
 		return err
 	}
-	return conn.Call(ctx, method, params, result)
+	return normalizePluginErr(conn.Call(ctx, method, params, result))
 }
 
 func (p *pluginProc) Connect(cfg proto.ConnectParams) (Session, error) {
@@ -547,6 +613,19 @@ type remoteSession struct {
 	// then fails, it reports the clean db.ErrQueryCancelled instead of the
 	// driver's raw "context canceled" noise. Reset at every query start.
 	cancelAsked atomic.Bool
+
+	// Metadata slot: a separate database connection in the plugin process
+	// used only for read-only catalog/metrics calls (Tables, Columns, Metrics).
+	// A long user query or an open manual transaction on connID cannot block
+	// the schema tree or mix uncommitted DDL into it. Older plugins (or
+	// in-memory databases) without meta.slot answer ErrNotSupported and
+	// fall back to the primary connID (metaUnsupported).
+	metaMu          sync.Mutex
+	metaID          string // slot connID; empty until opened
+	metaVersion     uint64 // catalog generation metaID was opened with
+	catalogVersion  uint64 // bumped on DDL success; invalidates a stale slot
+	metaUnsupported bool
+	metaErr         error
 }
 
 // TakeRebuilt reports whether this session was re-opened on a rebuilt plugin
@@ -595,6 +674,11 @@ func (s *remoteSession) live(ctx context.Context) error {
 	}
 	s.connID, s.server = connID, server
 	s.wide = conn.Wide(connID, s.cfg.Database)
+	// A rebuilt process holds none of the old slot IDs: forget the cached slot.
+	s.metaMu.Lock()
+	s.metaID, s.metaVersion, s.metaErr = "", 0, nil
+	s.metaUnsupported = false
+	s.metaMu.Unlock()
 	if s.rebuilt.CompareAndSwap(false, true) {
 		logf("pluginhost: %s 会话在重建后的进程上重新打开（旧 connID 与服务端会话已丢失）", s.p.Info().Code)
 	}
@@ -617,27 +701,84 @@ func (s *remoteSession) serverView() string {
 	return s.server
 }
 
+// metaConn resolves the connID for read-only metadata calls. It returns the
+// slot's connID and dedicated=true when a separate metadata slot is live, or
+// (primaryConnID, false) for plugins without the slot capability. Errors from
+// a plugin that *does* support slots are returned explicitly rather than
+// silently sharing a wedged primary session.
+func (s *remoteSession) metaConn(ctx context.Context) (id string, dedicated bool, err error) {
+	if err := s.live(ctx); err != nil {
+		return "", false, err
+	}
+	connID, _ := s.connView()
+
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	if s.metaUnsupported {
+		return connID, false, nil
+	}
+	if s.metaID != "" && s.metaVersion == s.catalogVersion {
+		return s.metaID, true, nil
+	}
+	if s.metaErr != nil {
+		return "", false, s.metaErr
+	}
+
+	version := strconv.FormatUint(s.catalogVersion, 10)
+	var opened proto.OpenResult
+	openErr := s.p.callUngated(ctx, proto.MethodOpenMetaSlot, proto.OpenMetaSlotParams{
+		ConnID: connID, CatalogVersion: version,
+	}, &opened)
+	if openErr != nil {
+		if errors.Is(openErr, dbcore.ErrNotSupported) {
+			s.metaUnsupported = true
+			return connID, false, nil
+		}
+		s.metaErr = openErr
+		return "", false, openErr
+	}
+	// Retire a stale slot from a previous catalog generation after the
+	// replacement opened, so catalog refresh never briefly loses its lane.
+	if stale := s.metaID; stale != "" && stale != opened.ConnID {
+		go func() {
+			cctx, ccancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer ccancel()
+			_ = s.p.callUngated(cctx, proto.MethodCloseMetaSlot, proto.CloseMetaSlotParams{ConnID: stale}, nil)
+		}()
+	}
+	s.metaID, s.metaVersion = opened.ConnID, s.catalogVersion
+	return s.metaID, true, nil
+}
+
 func (s *remoteSession) Tables() ([]proto.ObjectInfo, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	if err := s.live(ctx); err != nil {
+	id, dedicated, err := s.metaConn(ctx)
+	if err != nil {
 		return nil, err
 	}
-	connID, _ := s.connView()
 	var res proto.TablesResult
-	err := s.p.call(ctx, proto.MethodTables, proto.TablesParams{ConnID: connID}, &res)
+	if dedicated {
+		err = s.p.callUngated(ctx, proto.MethodTables, proto.TablesParams{ConnID: id}, &res)
+	} else {
+		err = s.p.call(ctx, proto.MethodTables, proto.TablesParams{ConnID: id}, &res)
+	}
 	return res.Objects, err
 }
 
 func (s *remoteSession) Columns(table string) ([]proto.ColumnInfo, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	if err := s.live(ctx); err != nil {
+	id, dedicated, err := s.metaConn(ctx)
+	if err != nil {
 		return nil, err
 	}
-	connID, _ := s.connView()
 	var res proto.ColumnsResult
-	err := s.p.call(ctx, proto.MethodColumns, proto.ColumnsParams{ConnID: connID, Table: table}, &res)
+	if dedicated {
+		err = s.p.callUngated(ctx, proto.MethodColumns, proto.ColumnsParams{ConnID: id, Table: table}, &res)
+	} else {
+		err = s.p.call(ctx, proto.MethodColumns, proto.ColumnsParams{ConnID: id, Table: table}, &res)
+	}
 	return res.Columns, err
 }
 
@@ -655,18 +796,115 @@ func (s *remoteSession) Query(sqlText string, maxRows int) (proto.QueryResult, e
 		// The user cancelled this statement: surface the clean sentinel.
 		return proto.QueryResult{}, ErrQueryCancelled
 	}
+	if err == nil && isCatalogDDL(sqlText) && !s.InTransaction() {
+		s.bumpCatalogVersion()
+	}
 	return res, err
 }
 
-func (s *remoteSession) Browse(table string, limit int) (proto.QueryResult, error) {
+// bumpCatalogVersion invalidates the cached metadata slot's generation so the
+// next catalog read opens a fresh metadata connection with a current snapshot.
+func (s *remoteSession) bumpCatalogVersion() {
+	s.metaMu.Lock()
+	s.catalogVersion++
+	s.metaMu.Unlock()
+}
+
+// isCatalogDDL reports whether sqlText starts with a DDL verb. Lightweight
+// prefix check (after stripping leading comments/whitespace); false positives
+// only cost an extra slot connection, never a wrong query.
+func isCatalogDDL(sqlText string) bool {
+	s := strings.TrimSpace(strings.ToUpper(sqlText))
+	for strings.HasPrefix(s, "--") || strings.HasPrefix(s, "/*") {
+		if strings.HasPrefix(s, "--") {
+			nl := strings.IndexByte(s, '\n')
+			if nl < 0 {
+				return false
+			}
+			s = strings.TrimSpace(s[nl+1:])
+			continue
+		}
+		end := strings.Index(s, "*/")
+		if end < 0 {
+			return false
+		}
+		s = strings.TrimSpace(s[end+2:])
+	}
+	for _, verb := range []string{"CREATE ", "DROP ", "ALTER ", "TRUNCATE ", "RENAME ", "COMMENT ", "GRANT ", "REVOKE "} {
+		if strings.HasPrefix(s, verb) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasPluginFeature reports whether the plugin process announced feature f.
+func (s *remoteSession) hasPluginFeature(f string) bool {
+	s.p.mu.Lock()
+	defer s.p.mu.Unlock()
+	for _, pf := range s.p.features {
+		if pf == f {
+			return true
+		}
+	}
+	return false
+}
+
+// supportsBrowsePage reports whether the plugin process announced the
+// structured-page browse capability in its meta features.
+func (s *remoteSession) supportsBrowsePage() bool {
+	return s.hasPluginFeature(proto.FeatureBrowsePage)
+}
+
+// supportsTransactions reports whether the plugin declared transaction support.
+// A plugin without FeatureTransactions (older build) is still permitted to try
+// transactions — only an explicit absence when it declares the pluginkit
+// baseline matters — so missing the flag never breaks legacy plugin sessions.
+func (s *remoteSession) supportsTransactions() bool {
+	return true
+}
+
+// supportsCreateDatabase honours an explicit FeatureCreateDBUnsupported
+// declaration (e.g. Oracle) so callers can hide the entry before the user acts.
+func (s *remoteSession) supportsCreateDatabase() bool {
+	return !s.hasPluginFeature(proto.FeatureCreateDBUnsupported)
+}
+
+// Browse fetches one page of a table. Pages needing Offset, Schema, Filter,
+// Sort or Where go through MethodBrowsePage on plugins that declare
+// FeatureBrowsePage; without that declaration the request fails explicitly
+// with ErrNotSupported rather than letting an old plugin drop the predicate.
+// Plain first-page browsing (Limit only) uses MethodBrowse and still falls
+// back to an old plugin's ERR_NOT_SUPPORTED answer.
+func (s *remoteSession) Browse(opts BrowseOptions) (proto.QueryResult, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), pluginQueryTimeout)
 	defer cancel()
 	if err := s.live(ctx); err != nil {
 		return proto.QueryResult{}, err
 	}
 	connID, _ := s.connView()
+	p := proto.BrowseParams{ConnID: connID, Table: opts.Table, Schema: opts.Schema,
+		Limit: opts.Limit, Offset: opts.Offset, Sort: make([]proto.SortArg, 0, len(opts.Sort)), Where: opts.Where}
+	for _, f := range opts.Filter {
+		val := proto.CellPayload{Kind: "text", Text: f.Value}
+		if strings.EqualFold(f.Op, "is null") || strings.EqualFold(f.Op, "is not null") {
+			val = proto.CellPayload{Kind: "null"}
+		}
+		p.Filter = append(p.Filter, proto.FilterArg{Column: f.Column, Op: strings.ToLower(strings.TrimSpace(f.Op)), Value: val})
+	}
+	for _, s := range opts.Sort {
+		p.Sort = append(p.Sort, proto.SortArg{Column: s.Column, Desc: s.Desc})
+	}
+	needsPage := p.Offset != 0 || p.Schema != "" || strings.TrimSpace(p.Where) != "" || len(p.Filter) > 0 || len(p.Sort) > 0
+	method := proto.MethodBrowse
+	if needsPage {
+		if !s.supportsBrowsePage() {
+			return proto.QueryResult{}, fmt.Errorf("%w: plugin does not support structured browse pages", dbcore.ErrNotSupported)
+		}
+		method = proto.MethodBrowsePage
+	}
 	var res proto.QueryResult
-	err := s.p.call(ctx, proto.MethodBrowse, proto.BrowseParams{ConnID: connID, Table: table, Limit: limit}, &res)
+	err := s.p.call(ctx, method, p, &res)
 	return res, err
 }
 
@@ -722,6 +960,18 @@ func (s *remoteSession) Close() {
 		// Best effort: a failed close just leaves the conn to die with the process.
 		_ = s.p.call(ctx, proto.MethodClose, proto.CloseParams{ConnID: connID}, nil)
 	}
+	// close on the plugin cascades to the metadata slot owned by connID; also
+	// close the slot explicitly so non-pluginkit handlers that own a slot
+	// release it too, and clear local state so a stray reference never reuses it.
+	s.metaMu.Lock()
+	metaID := s.metaID
+	s.metaID, s.metaErr = "", nil
+	s.metaMu.Unlock()
+	if metaID != "" && metaID != connID {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = s.p.call(ctx, proto.MethodCloseMetaSlot, proto.CloseMetaSlotParams{ConnID: metaID}, nil)
+	}
 	// FQ-01: drop the reference on the plugin process; the last session to
 	// leave unloads it (the broker rule §6.2).
 	s.p.unref()
@@ -740,7 +990,7 @@ func (s *remoteSession) Begin() error {
 		return err
 	}
 	_, wide := s.connView()
-	return wide.BeginTx(ctx)
+	return normalizePluginErr(wide.BeginTx(ctx))
 }
 
 func (s *remoteSession) Commit() error {
@@ -750,7 +1000,11 @@ func (s *remoteSession) Commit() error {
 		return err
 	}
 	_, wide := s.connView()
-	return wide.CommitTx(ctx)
+	err := normalizePluginErr(wide.CommitTx(ctx))
+	if err == nil {
+		s.bumpCatalogVersion()
+	}
+	return err
 }
 
 func (s *remoteSession) Rollback() error {
@@ -760,7 +1014,7 @@ func (s *remoteSession) Rollback() error {
 		return err
 	}
 	_, wide := s.connView()
-	return wide.RollbackTx(ctx)
+	return normalizePluginErr(wide.RollbackTx(ctx))
 }
 
 // InTransaction reports the mirrored transaction state the kernel keeps for
@@ -776,16 +1030,30 @@ func (s *remoteSession) InTransaction() bool {
 func (s *remoteSession) Metrics() ([]proto.Metric, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	if err := s.live(ctx); err != nil {
-		return nil, err
-	}
-	_, wide := s.connView()
-	metrics, err := wide.ServerMetrics(ctx)
+	id, dedicated, err := s.metaConn(ctx)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]proto.Metric, 0, len(metrics))
-	for _, m := range metrics {
+	var res proto.MetricsResult
+	if dedicated {
+		err = s.p.callUngated(ctx, proto.MethodMetrics, proto.MetricsParams{ConnID: id}, &res)
+	} else {
+		// Primary-connection fallback uses the kernel's wide path (which
+		// mirrors transaction state cleanly on the primary connection).
+		_, wide := s.connView()
+		var metrics []dbcore.Metric
+		metrics, err = wide.ServerMetrics(ctx)
+		if err == nil {
+			for _, m := range metrics {
+				res.Metrics = append(res.Metrics, proto.Metric{Label: m.Label, Value: m.Value, Group: m.Group})
+			}
+		}
+	}
+	if err != nil {
+		return nil, normalizePluginErr(err)
+	}
+	out := make([]proto.Metric, 0, len(res.Metrics))
+	for _, m := range res.Metrics {
 		out = append(out, proto.Metric{Label: m.Label, Value: m.Value, Group: m.Group})
 	}
 	return out, nil
@@ -810,7 +1078,10 @@ func (s *remoteSession) QueryStream(sqlText string, batch int, emit func(cols []
 		if s.cancelAsked.Load() {
 			return proto.QueryResult{}, ErrQueryCancelled
 		}
-		return proto.QueryResult{}, err
+		return proto.QueryResult{}, normalizePluginErr(err)
+	}
+	if isCatalogDDL(sqlText) && !s.InTransaction() {
+		s.bumpCatalogVersion()
 	}
 	return proto.QueryResult{RowsAffected: result.AffectedRows, DurationMS: result.DurationMS}, nil
 }
@@ -924,7 +1195,7 @@ func (s *remoteSession) UpdateRow(table string, pk, changes map[string]*string) 
 	if err := s.live(ctx); err != nil {
 		return err
 	}
-	return s.wide.UpdateRow(ctx, table, valuesOf(pk), valuesOf(changes))
+	return normalizePluginErr(s.wide.UpdateRow(ctx, table, valuesOf(pk), valuesOf(changes)))
 }
 
 func (s *remoteSession) InsertRow(table string, values map[string]*string) error {
@@ -933,7 +1204,7 @@ func (s *remoteSession) InsertRow(table string, values map[string]*string) error
 	if err := s.live(ctx); err != nil {
 		return err
 	}
-	return s.wide.InsertRow(ctx, table, valuesOf(values))
+	return normalizePluginErr(s.wide.InsertRow(ctx, table, valuesOf(values)))
 }
 
 func (s *remoteSession) DeleteRow(table string, pk map[string]*string) error {
@@ -942,7 +1213,7 @@ func (s *remoteSession) DeleteRow(table string, pk map[string]*string) error {
 	if err := s.live(ctx); err != nil {
 		return err
 	}
-	return s.wide.DeleteRow(ctx, table, valuesOf(pk))
+	return normalizePluginErr(s.wide.DeleteRow(ctx, table, valuesOf(pk)))
 }
 
 // ApplyChanges forwards the whole commit to the plugin, which runs it inside
@@ -968,7 +1239,11 @@ func (s *remoteSession) ApplyChanges(table string, updates []RowEdit, deletes []
 	for _, i := range inserts {
 		req.Inserts = append(req.Inserts, valuesOf(i))
 	}
-	return s.wide.ApplyBatch(ctx, req)
+	err := normalizePluginErr(s.wide.ApplyBatch(ctx, req))
+	if err == nil && len(ddl) > 0 && !s.InTransaction() {
+		s.bumpCatalogVersion()
+	}
+	return err
 }
 
 // TransferDriver hands the kernel the wide Conn as a SQLDriver view —
@@ -987,12 +1262,19 @@ func (s *remoteSession) TransferDriver() (dbcore.SQLDriver, error) {
 // CreateDatabase forwards the request to the plugin process, reusing the already
 // opened connection (postgres/mssql create databases from any open connection).
 func (s *remoteSession) CreateDatabase(name string, opts map[string]string) error {
+	if !s.supportsCreateDatabase() {
+		return fmt.Errorf("%w: plugin does not support creating databases from a client session", dbcore.ErrNotSupported)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	if err := s.live(ctx); err != nil {
 		return err
 	}
-	return s.wide.CreateDatabase(ctx, name, opts)
+	err := normalizePluginErr(s.wide.CreateDatabase(ctx, name, opts))
+	if err == nil {
+		s.bumpCatalogVersion()
+	}
+	return err
 }
 
 // pluginQueryTimeout matches the statement cap inside plugins; the host side

@@ -1,72 +1,78 @@
 package main
 
 import (
-	"strings"
 	"testing"
 	"time"
+
+	"fynequery/db"
+	"fynequery/proto"
 )
 
-// A Redis key has no WHERE and no OFFSET: the filter dialog used to accept a
-// filter on any driver, and gotoOffset's `!pageSupported() && filterSQL == ""`
-// guard let a filtered key through to loadTablePage, which built
-// `SELECT * FROM "key" WHERE … LIMIT 301 OFFSET 0` and handed it to the Redis
-// session — which parses Redis commands, not SQL. The guard now covers both
-// shapes (paging and filtering) in one predicate.
+// fakeKVSession implements KeyAdmin so Capabilities classifies it as KV
+// (SQL=false, Paging=false, Filter=false).
+type fakeKVSession struct {
+	*fakeSession
+}
+
+func (fakeKVSession) KeyMeta(string) (db.KeyMeta, error)      { return db.KeyMeta{}, nil }
+func (fakeKVSession) DeleteKey(string) error                   { return nil }
+func (fakeKVSession) RenameKey(string, string) error           { return nil }
+func (fakeKVSession) SetKeyTTL(string, time.Duration) error    { return nil }
+func (fakeKVSession) Browse(o db.BrowseOptions) (proto.QueryResult, error) {
+	return proto.QueryResult{}, nil
+}
+
+// A Redis key has no WHERE and no OFFSET: the filter dialog and pager read
+// Caps.Filter / Caps.Paging, never the driver's name string.
 func TestRedisFilterAndPageNeverLeaveAsSQL(t *testing.T) {
 	ws := newTestWorkspace()
-	ws.conn = Connection{Driver: "redis"}
-	sess := &fakeSession{}
+	ws.conn = Connection{Driver: "postgres"} // name string says SQL; session caps say KV
+	sess := fakeKVSession{&fakeSession{}}
 	ws.sess = sess
 
-	if ws.pageSupported() {
-		t.Fatal("redis must not report SQL paging support")
+	if ws.caps().Paging || ws.caps().Filter || ws.caps().SQL {
+		t.Fatal("KV session must not report SQL paging or filtering even when conn.Driver is 'postgres'")
 	}
 
 	tab := &dataTableTab{name: "mykey", filterSQL: "id = 1"}
 	ws.activeData = tab
 
-	// Direct calls: the full showTab pane machinery needs a rendered window,
-	// which is irrelevant to the SQL-leak guard under test.
-	ws.gotoOffset(1) // would previously build SELECT … OFFSET 1
-	ws.applyFilter() // would previously route through gotoOffset(0)
-	if len(sess.ran) != 0 {
-		t.Fatalf("a Redis key must never answer a page/filter through SQL, ran: %v", sess.ran)
+	ws.gotoOffset(1)
+	ws.applyFilter()
+	if got := sess.browseCalls(); len(got) != 0 || len(sess.ran) != 0 {
+		t.Fatalf("a KV session must never answer a page/filter, browsed: %v ran: %v", got, sess.ran)
 	}
 }
 
-// The SQL path keeps working: a paged driver with a filter still pages through
-// the WHERE clause.
+// A SQL session with an unrecognized driver name still pages through Browse
+// because capability detection reads the session, not conn.Driver.
 func TestSQLDriverFilteredPageStillQueries(t *testing.T) {
 	ws := newTestWorkspace()
-	ws.conn = Connection{Driver: "mysql"}
+	ws.conn = Connection{Driver: "unknown_custom_sql"}
 	sess := &fakeSession{}
 	ws.sess = sess
 
-	if !ws.pageSupported() {
-		t.Fatal("mysql must report SQL paging support")
+	if !ws.caps().Paging || !ws.caps().Filter {
+		t.Fatal("a SQL session must report paging and filtering regardless of driver name")
 	}
 
-	tab := &dataTableTab{name: "users", filterSQL: "`id` = 1"}
-	tab.offset = -1 // applyFilter stamps -1 to push past gotoOffset's same-page guard
+	tab := &dataTableTab{name: "users", filterSQL: "id = 1", offset: -1}
 	ws.filterSQL = tab.filterSQL
 	ws.activeData = tab
 
 	ws.applyFilter()
-	// loadTablePage runs the query in a safeGo worker; wait for it to land.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if len(sess.ran) > 0 {
+	var calls []db.BrowseOptions
+	for range 200 {
+		if calls = sess.browseCalls(); len(calls) > 0 {
 			break
 		}
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
-	found := false
-	for _, sql := range sess.ran {
-		if strings.Contains(sql, "WHERE") && strings.Contains(sql, "LIMIT") {
-			found = true
-		}
+	if len(calls) == 0 {
+		t.Fatal("expected a Browse call for a SQL session, got none")
 	}
-	if !found {
-		t.Fatalf("a filtered page on an SQL driver must query with WHERE+LIMIT, ran: %v", sess.ran)
+	last := calls[len(calls)-1]
+	if last.Table != "users" || last.Where != "id = 1" || last.Offset != 0 {
+		t.Fatalf("expected parameterized browse with WHERE, got %+v", last)
 	}
 }

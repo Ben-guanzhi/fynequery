@@ -150,6 +150,8 @@ func (ws *workspace) renameKey(name string, ka db.KeyAdmin) {
 						showInfo(ws.window, "重命名键", err.Error())
 						return
 					}
+					ws.invalidateCatalogObject(name)
+					ws.invalidateCatalogObject(dst)
 					ws.closeDataTabNamed(name)
 					ws.loadInventory()
 					ws.openTable(dst)
@@ -176,6 +178,7 @@ func (ws *workspace) deleteKey(name string, ka db.KeyAdmin) {
 							showInfo(ws.window, "删除键", err.Error())
 							return
 						}
+						ws.invalidateCatalogObject(name)
 						ws.closeDataTabNamed(name)
 						ws.loadInventory()
 						ws.logf("已删除键 %s", name)
@@ -295,7 +298,7 @@ func (ws *workspace) cloneTable(name, quote string) {
 			return
 		}
 		sql := ws.cloneSQL(name, quote, dst, ws.quoteTable(dst))
-		ws.runObjectSQL("克隆 "+name, sql)
+		ws.runObjectSQL("克隆 "+name, sql, dst)
 	}, ws.window)
 }
 
@@ -305,7 +308,7 @@ func (ws *workspace) confirmTruncate(name, quote string) {
 		fmt.Sprintf("Delete all rows in %s? This cannot be undone.", name),
 		func(ok bool) {
 			if ok {
-				ws.runObjectSQL("Truncate "+name, ws.truncateSQL(name, quote))
+				ws.runObjectSQL("Truncate "+name, ws.truncateSQL(name, quote), name)
 			}
 		}, ws.window).Show()
 }
@@ -323,7 +326,7 @@ func (ws *workspace) confirmDrop(name, quote string) {
 		fmt.Sprintf("Drop %s %s? This cannot be undone.", kind, name),
 		func(ok bool) {
 			if ok {
-				ws.runObjectSQL("Delete "+name, dropSQL(ws.conn.Driver, kind, quote))
+				ws.runObjectSQL("Delete "+name, dropSQL(ws.conn.Driver, kind, quote), name)
 			}
 		}, ws.window).Show()
 }
@@ -345,7 +348,7 @@ func dropSQL(driver, kind, quote string) string {
 
 // runObjectSQL executes a DDL/DML statement and refreshes the sidebar (and the
 // open table, when it is the one affected).
-func (ws *workspace) runObjectSQL(title, sql string) {
+func (ws *workspace) runObjectSQL(title, sql, changed string) {
 	if ws.sess == nil {
 		return
 	}
@@ -359,8 +362,9 @@ func (ws *workspace) runObjectSQL(title, sql string) {
 				showInfo(ws.window, title, err.Error())
 				return
 			}
+			ws.invalidateCatalogObject(changed)
 			ws.loadInventory()
-			if ws.tableName != "" {
+			if ws.tableName != "" && (changed == "" || ws.tableName == changed) {
 				ws.reloadTable()
 			}
 		})

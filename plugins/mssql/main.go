@@ -12,6 +12,7 @@ import (
 
 	_ "github.com/microsoft/go-mssqldb" // registers the "sqlserver" driver
 
+	"github.com/Ben-guanzhi/dbcore"
 	"github.com/Ben-guanzhi/dbcore/mssql"
 	"github.com/Ben-guanzhi/dbcore/sqltext"
 
@@ -118,6 +119,9 @@ func (msDialect) ListColumns(db *sql.DB, table string) ([]proto.ColumnInfo, erro
 	}
 	return out, nil
 }
+
+// PageDialect supplies SQL Server's T-SQL dialect for structured browse.
+func (msDialect) PageDialect() dbcore.Dialect { return mssql.MSSQLDialect{} }
 
 func (msDialect) BrowseSQL(table string, limit int) string {
 	// [] is not standard SQL but is the SQL Server quote character.

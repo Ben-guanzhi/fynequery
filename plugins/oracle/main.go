@@ -12,6 +12,7 @@ import (
 
 	goora "github.com/sijms/go-ora/v2"
 
+	"github.com/Ben-guanzhi/dbcore"
 	"github.com/Ben-guanzhi/dbcore/oracle"
 	"github.com/Ben-guanzhi/dbcore/sqltext"
 
@@ -80,6 +81,9 @@ func (oraDialect) ListColumns(db *sql.DB, table string) ([]proto.ColumnInfo, err
 	return out, nil
 }
 
+// PageDialect supplies Oracle's dialect for structured browse.
+func (oraDialect) PageDialect() dbcore.Dialect { return oracle.OracleDialect{} }
+
 func (oraDialect) BrowseSQL(table string, limit int) string {
 	return fmt.Sprintf("SELECT * FROM %s FETCH FIRST %d ROWS ONLY", quoteOra(table), limit)
 }
@@ -109,6 +113,10 @@ func (oraDialect) Metrics(db *sql.DB) ([]proto.Metric, error) {
 func (oraDialect) CreateDatabase(db *sql.DB, name, charset, collation string) error {
 	return fmt.Errorf("oracle does not support creating databases from a client session; use DBCA or your DBA tooling")
 }
+
+// SupportsCreateDatabase opts Oracle out of FeatureCreateDB so the sidebar's
+// "新建数据库" entry is hidden rather than failing after the user types a name.
+func (oraDialect) SupportsCreateDatabase() bool { return false }
 
 func quoteOra(name string) string {
 	if q, err := sqltext.QuoteIdent("oracle", name); err == nil {

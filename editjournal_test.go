@@ -4,10 +4,10 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
+	"fynequery/db"
 	"fynequery/proto"
 )
 
@@ -174,22 +174,19 @@ func TestEditJournalCorruptFileIgnored(t *testing.T) {
 // row the edits below must NOT match.
 type pageFakeSession struct{ fakeSession }
 
-func (f *pageFakeSession) Query(sql string, maxRows int) (proto.QueryResult, error) {
-	if strings.HasPrefix(sql, "SELECT * FROM") {
-		s := func(v string) proto.CellPayload { return proto.CellPayload{Kind: "text", Text: v} }
-		cols := []proto.ColumnInfo{{Name: "id", Key: "PK"}, {Name: "name"}}
-		if !strings.HasSuffix(sql, "OFFSET 0") {
-			return proto.QueryResult{
-				Columns: cols,
-				Rows:    [][]proto.CellPayload{{s("3"), {Kind: "null"}}},
-			}, nil
-		}
+func (f *pageFakeSession) Browse(o db.BrowseOptions) (proto.QueryResult, error) {
+	s := func(v string) proto.CellPayload { return proto.CellPayload{Kind: "text", Text: v} }
+	cols := []proto.ColumnInfo{{Name: "id", Key: "PK"}, {Name: "name"}}
+	if o.Offset != 0 {
 		return proto.QueryResult{
 			Columns: cols,
-			Rows:    [][]proto.CellPayload{{s("1"), s("alice")}, {s("2"), s("bob")}, {s("3"), {Kind: "null"}}},
+			Rows:    [][]proto.CellPayload{{s("3"), {Kind: "null"}}},
 		}, nil
 	}
-	return f.fakeSession.Query(sql, maxRows)
+	return proto.QueryResult{
+		Columns: cols,
+		Rows:    [][]proto.CellPayload{{s("1"), s("alice")}, {s("2"), s("bob")}, {s("3"), {Kind: "null"}}},
+	}, nil
 }
 
 // waitForGridSwap waits until loadTablePage's async callback has COMPLETED

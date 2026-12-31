@@ -7,13 +7,17 @@ package main
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/widget"
 
 	"fynequery/db"
+	"fynequery/internal/transfer"
 	"github.com/Ben-guanzhi/dbcore"
 )
 
@@ -71,32 +75,52 @@ func (ws *workspace) showTransferDialog(table string, src, dst db.TransferSessio
 	dlg.Show()
 }
 
-// runTransfer 在后台执行内核 TransferTable：进度对话框实时显示行数，
-// 完成后报总数；失败显示已传行数与错误。
+// runTransfer 在后台执行内核 TransferTable：带 Cancel 的进度对话框实时
+// 显示已传行数，取消即 context 取消（内核在批间检查）；完成后报总数，
+// 失败显示已传行数与错误。
 func (ws *workspace) runTransfer(table string, src, dst db.TransferSession, target Connection, batchSize int) {
-	progress := dialog.NewProgressInfinite("Transfer", "Transferring "+table+"…", ws.window)
-	progress.Show()
+	rowsLabel := widget.NewLabel("0 rows transferred")
+	bar := widget.NewProgressBarInfinite()
+	cancelBtn := widget.NewButton("Cancel", nil)
+	body := container.NewVBox(
+		widget.NewLabel("Transferring "+table+"…"),
+		bar,
+		rowsLabel,
+		container.NewHBox(layout.NewSpacer(), cancelBtn),
+	)
+	dlg := dialog.NewCustomWithoutButtons("Transfer", body, ws.window)
+	dlg.Resize(fyne.NewSize(360, 160))
+	dlg.Show()
+
 	gen := ws.nextGen()
-	var total int64
+	ctx, cancel := context.WithCancel(context.Background())
+	var cancelled atomic.Bool
+	cancelBtn.OnTapped = func() {
+		cancelled.Store(true)
+		cancel()
+		dlg.Hide()
+	}
+
 	safeGo("transfer."+table, func() {
-		var srcDrv, dstDrv dbcore.SQLDriver
-		var err error
-		srcDrv, err = src.TransferDriver()
-		if err == nil {
-			dstDrv, err = dst.TransferDriver()
-			if err == nil {
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
-				defer cancel()
-				total, err = dbcore.TransferTable(ctx, srcDrv, dstDrv,
-					dbcore.TransferSpec{Table: table, BatchSize: batchSize},
-					func(p dbcore.TransferProgress) {
-						// 进度回调来自内核 goroutine——行数在完成后统一报。
-						_ = p
-					})
+		defer cancel()
+		ctx, timeout := context.WithTimeout(ctx, 30*time.Minute)
+		defer timeout()
+		total, err := transfer.Run(ctx, src, dst, table, batchSize, func(p dbcore.TransferProgress) {
+			// 进度回调来自内核 goroutine：行数回 UI 线程更新。
+			rows := p.Rows
+			if !ws.current(gen) {
+				return
 			}
-		}
+			safeDo(func() {
+				rowsLabel.SetText(fmt.Sprintf("%d rows transferred", rows))
+			})
+		})
 		safeDo(func() {
-			progress.Hide()
+			dlg.Hide()
+			if cancelled.Load() {
+				showInfo(ws.window, "Transfer", fmt.Sprintf("已取消：已传 %d 行到 %s.%s。", total, target.Name, table))
+				return
+			}
 			if !ws.current(gen) {
 				return
 			}

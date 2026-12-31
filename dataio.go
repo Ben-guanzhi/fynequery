@@ -41,7 +41,10 @@ func (t *dataTable) exportRows(w fyne.Window) {
 	next := widget.NewButton("Save…", func() {
 		format := sel.Selected
 		dlg.Hide()
-		content, fileName, filter := t.exportContent(format)
+		fileName, filter := exportFileMeta(format)
+		// 快照网格数据（只 shallow-copy 前 maxCopyRows 行的指针与 dirty 表），
+		// 让渲染在 worker 里做，不阻塞 UI 线程，也不与后续编辑竞争。
+		snap := t.exportSnapshot()
 		save := dialog.NewFileSave(func(wc fyne.URIWriteCloser, err error) {
 			if err != nil {
 				dialog.NewError(err, w).Show()
@@ -50,12 +53,18 @@ func (t *dataTable) exportRows(w fyne.Window) {
 			if wc == nil {
 				return
 			}
-			if _, werr := wc.Write([]byte(content)); werr != nil {
-				dialog.NewError(werr, w).Show()
-			}
-			if cerr := wc.Close(); cerr != nil {
-				dialog.NewError(cerr, w).Show()
-			}
+			safeGo("export", func() {
+				content := snap.exportContent(format)
+				_, werr := wc.Write([]byte(content))
+				cerr := wc.Close()
+				if werr != nil {
+					safeDo(func() { dialog.NewError(werr, w).Show() })
+					return
+				}
+				if cerr != nil {
+					safeDo(func() { dialog.NewError(cerr, w).Show() })
+				}
+			})
 		}, w)
 		save.SetFilter(filter)
 		save.SetFileName(fileName)
@@ -73,16 +82,56 @@ func (t *dataTable) exportRows(w fyne.Window) {
 	dlg.Show()
 }
 
-// exportContent renders the result in the chosen format and returns the text,
-// a default filename and the matching file filter.
-func (t *dataTable) exportContent(format string) (content, fileName string, filter storage.FileFilter) {
+// exportFileMeta returns the default filename and file filter for a format.
+func exportFileMeta(format string) (fileName string, filter storage.FileFilter) {
 	switch format {
 	case "JSON":
-		return t.allJSON(), "export.json", storage.NewExtensionFileFilter([]string{".json"})
+		return "export.json", storage.NewExtensionFileFilter([]string{".json"})
 	case "SQL INSERT":
-		return t.allInserts(), "export.sql", storage.NewExtensionFileFilter([]string{".sql"})
+		return "export.sql", storage.NewExtensionFileFilter([]string{".sql"})
 	default:
-		return t.allCSV(), "export.csv", storage.NewExtensionFileFilter([]string{".csv"})
+		return "export.csv", storage.NewExtensionFileFilter([]string{".csv"})
+	}
+}
+
+// exportSnapshot shallow-copies the parts of the grid the renderers read
+// (rows capped at maxCopyRows, dirty overlay, dialect), so rendering can run
+// off the UI thread without racing later edits.
+func (t *dataTable) exportSnapshot() *dataTable {
+	snap := &dataTable{driver: t.driver, tableName: t.tableName}
+	n := len(t.data.Rows)
+	if n > maxCopyRows {
+		n = maxCopyRows
+	}
+	rows := make([][]*string, n)
+	for i := 0; i < n; i++ {
+		rows[i] = append([]*string(nil), t.data.Rows[i]...)
+	}
+	data := &TableData{Cols: append([]ColumnInfo(nil), t.data.Cols...), Rows: rows}
+	if len(t.dirty) > 0 {
+		dirty := make(map[int]map[int]*string, len(t.dirty))
+		for r, m := range t.dirty {
+			cp := make(map[int]*string, len(m))
+			for c, v := range m {
+				cp[c] = v
+			}
+			dirty[r] = cp
+		}
+		snap.dirty = dirty
+	}
+	snap.data = data
+	return snap
+}
+
+// exportContent renders the snapshot in the chosen format.
+func (t *dataTable) exportContent(format string) string {
+	switch format {
+	case "JSON":
+		return t.allJSON()
+	case "SQL INSERT":
+		return t.allInserts()
+	default:
+		return t.allCSV()
 	}
 }
 

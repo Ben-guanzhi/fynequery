@@ -6,6 +6,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"strconv"
@@ -321,6 +322,9 @@ func (s *mysqlSession) queryOnce(sqlText string, maxRows int) (proto.QueryResult
 		if err != nil && killed {
 			return proto.QueryResult{}, ErrQueryCancelled
 		}
+		if err != nil {
+			s.clearDeadTx(tx, err)
+		}
 		return res, err
 	}
 
@@ -381,16 +385,37 @@ func (s *mysqlSession) KillQuery() error {
 	return err
 }
 
-// Browse returns the first rows of a table for the sidebar data tab.
-func (s *mysqlSession) Browse(table string, limit int) (proto.QueryResult, error) {
-	q := fmt.Sprintf("SELECT * FROM %s LIMIT %d", quoteMySQL(table), limit)
+// Browse returns one page of rows of a table, built with the MySQL dialect's
+// quoting/placeholders and bound parameters. An active manual transaction is
+// honoured so uncommitted edits stay visible.
+func (s *mysqlSession) Browse(opts BrowseOptions) (proto.QueryResult, error) {
+	filters := make([]dbcore.FilterExpr, 0, len(opts.Filter))
+	for _, f := range opts.Filter {
+		op := dbcore.FilterOp(strings.ToLower(strings.TrimSpace(f.Op)))
+		val := dbcore.Value{Kind: dbcore.ValText, S: f.Value}
+		if strings.EqualFold(f.Op, "is null") || strings.EqualFold(f.Op, "is not null") {
+			val = dbcore.Value{Kind: dbcore.ValNull}
+		}
+		filters = append(filters, dbcore.FilterExpr{Column: f.Column, Op: op, Value: val})
+	}
+	order := make([]dbcore.SortKey, 0, len(opts.Sort))
+	for _, s := range opts.Sort {
+		order = append(order, dbcore.SortKey{Column: s.Column, Desc: s.Desc})
+	}
+	q, args, err := sqlkit.BuildBrowseQuery(dbcoremysql.MySQLDialect{}, opts.Schema, opts.Table,
+		opts.Limit, opts.Offset, filters, order, opts.Where, nil)
+	if err != nil {
+		return proto.QueryResult{}, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), sqlkit.Timeout)
+	defer cancel()
 	s.mu.Lock()
 	tx := s.tx
 	s.mu.Unlock()
 	if tx != nil {
-		return sqlkit.Run(tx, q, limit)
+		return sqlkit.RunBrowseQuery(ctx, tx, q, args, opts.Limit)
 	}
-	return sqlkit.Run(s.db, q, limit)
+	return sqlkit.RunBrowseQuery(ctx, s.db, q, args, opts.Limit)
 }
 
 // Metrics returns curated read-only MySQL server metrics from SHOW GLOBAL STATUS.
@@ -613,10 +638,41 @@ func (s *mysqlSession) rollbackOnce() error {
 }
 
 // InTransaction reports whether a manual transaction is currently open.
+// A transaction whose handle or pinned connection has already died is
+// cleared on sight rather than reported open from a stale local pointer.
 func (s *mysqlSession) InTransaction() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.tx != nil
+	return s.tx != nil && !s.txExpired
+}
+
+// clearDeadTx drops the session's manual-transaction state when the server or
+// driver reports the transaction/pinned connection is gone (e.g. after an
+// implicit server rollback or connection drop).
+func (s *mysqlSession) clearDeadTx(tx *sql.Tx, err error) {
+	if !errors.Is(err, sql.ErrTxDone) && !errors.Is(err, driver.ErrBadConn) {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.tx != tx {
+		return
+	}
+	s.clearDeadTxLocked(tx)
+}
+
+func (s *mysqlSession) clearDeadTxLocked(tx *sql.Tx) {
+	if s.txTimer != nil {
+		s.txTimer.Stop()
+		s.txTimer = nil
+	}
+	_ = tx.Rollback()
+	if s.txConn != nil {
+		_ = s.txConn.Close()
+		s.txConn = nil
+	}
+	s.tx = nil
+	s.txExpired = false
 }
 
 // QueryStream runs a statement and emits its result in batches as rows are read
@@ -641,6 +697,9 @@ func (s *mysqlSession) QueryStream(sqlText string, batch int, emit func(cols []p
 		return nil
 	})
 	if err != nil && !errors.Is(err, errStreamStopped) {
+		if tx != nil {
+			s.clearDeadTx(tx, err)
+		}
 		return proto.QueryResult{}, err
 	}
 	return proto.QueryResult{RowsAffected: res.RowsAffected, DurationMS: res.DurationMS}, nil

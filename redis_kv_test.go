@@ -77,12 +77,23 @@ func TestQueryPlaceholderRedis(t *testing.T) {
 	}
 }
 
+// keyAdminFakeSession is the smallest session satisfying Caps.KV (KeyAdmin);
+// kvMode keys off the session capability rather than the driver name string.
+type keyAdminFakeSession struct{ fakeSession }
+
+func (keyAdminFakeSession) KeyMeta(string) (db.KeyMeta, error)    { return db.KeyMeta{}, nil }
+func (keyAdminFakeSession) DeleteKey(string) error                { return nil }
+func (keyAdminFakeSession) RenameKey(string, string) error        { return nil }
+func (keyAdminFakeSession) SetKeyTTL(string, time.Duration) error { return nil }
+
 // TestKVChromeHiddenForRedis 专用键视图: KV 会话的数据页隐藏结构/索引 segment
 // 与 SQL 专属按钮(Filter/Columns/≡),退回 SQL 连接时全部恢复。
 func TestKVChromeHiddenForRedis(t *testing.T) {
 	ws := newTabHarness()
 	ws.pageMarkBtn = newFlatButton("≡")
 	ws.columnsBtn = newFlatButton("Columns")
+	ws.prevBtn = newFlatButton("‹")
+	ws.nextBtn = newFlatButton("›")
 	// 生产代码在 buildBottomBar 构建删除键按钮;测试里手工补齐,否则断言空指针。
 	ws.deleteKeyBtn = newFlatButton("删除键")
 	tab := &dataTableTab{name: "mykey"}
@@ -91,6 +102,7 @@ func TestKVChromeHiddenForRedis(t *testing.T) {
 
 	// SQL 连接:完整 chrome 可见。
 	ws.conn.Driver = "mysql"
+	ws.setSession(&fakeSession{})
 	ws.applyDataTab(tab)
 	if !ws.segment.Visible() {
 		t.Fatal("SQL data view must show the segment control")
@@ -98,18 +110,25 @@ func TestKVChromeHiddenForRedis(t *testing.T) {
 	if !ws.filterBtn.Visible() || !ws.columnsBtn.Visible() || !ws.pageMarkBtn.Visible() {
 		t.Fatal("SQL data view must show Filter/Columns/≡")
 	}
+	if !ws.prevBtn.Visible() || !ws.nextBtn.Visible() {
+		t.Fatal("SQL data view must show paging controls")
+	}
 	if ws.deleteKeyBtn.Visible() {
 		t.Fatal("SQL data view must not show 删除键")
 	}
 
-	// Redis:伪装退场。
+	// Redis:伪装退场（用实现 KeyAdmin 的会话，而非仅改驱动名）。
 	ws.conn.Driver = "redis"
+	ws.setSession(&keyAdminFakeSession{})
 	ws.applyDataTab(tab)
 	if ws.segment.Visible() {
 		t.Fatal("KV keys must not show the Structure/Indexes segments")
 	}
 	if ws.filterBtn.Visible() || ws.columnsBtn.Visible() || ws.pageMarkBtn.Visible() {
 		t.Fatal("KV keys must not show SQL-only buttons")
+	}
+	if ws.prevBtn.Visible() || ws.nextBtn.Visible() {
+		t.Fatal("KV keys must hide SQL offset paging controls")
 	}
 	if !ws.deleteKeyBtn.Visible() {
 		t.Fatal("KV keys must show 删除键")
@@ -120,12 +139,26 @@ func TestKVChromeHiddenForRedis(t *testing.T) {
 
 	// 切回 SQL 连接:chrome 恢复。
 	ws.conn.Driver = "mysql"
+	ws.setSession(&fakeSession{})
 	ws.applyDataTab(tab)
-	if !ws.segment.Visible() || !ws.filterBtn.Visible() {
+	if !ws.segment.Visible() || !ws.filterBtn.Visible() || !ws.prevBtn.Visible() || !ws.nextBtn.Visible() {
 		t.Fatal("switching back to SQL must restore the chrome")
 	}
 	if ws.deleteKeyBtn.Visible() {
 		t.Fatal("switching back to SQL must hide 删除键")
+	}
+}
+
+// TestKVModeDriverMetadataFallback 连接建立前的 chrome 用 DriverInfo 的 KV
+// 元数据判定存储形态，而不是在 UI 层比较驱动名字符串。
+func TestKVModeDriverMetadataFallback(t *testing.T) {
+	ws := &workspace{conn: Connection{Driver: "redis"}}
+	if !ws.kvMode() {
+		t.Fatal("redis driver metadata must report KV before a session exists")
+	}
+	ws.conn.Driver = "mysql"
+	if ws.kvMode() {
+		t.Fatal("mysql driver metadata must not report KV")
 	}
 }
 
@@ -245,7 +278,7 @@ func TestFinishRunReloadsKVInventory(t *testing.T) {
 	a := test.NewApp()
 	w := a.NewWindow("kv")
 	fired := false
-	qp := newQueryPane(w, Connection{Driver: "redis"}, &kvFakeSession{}, nil)
+	qp := newQueryPane(w, Connection{Driver: "redis"}, &keyAdminFakeSession{}, nil)
 	qp.CreateRenderer() // builds runBtn etc. that finishRun touches
 	qp.onKeysChanged = func() { fired = true }
 	qp.finishRun()
