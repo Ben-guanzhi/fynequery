@@ -1,4 +1,4 @@
-﻿package main
+package main
 
 // 数据字典导出（「更多功能」菜单）：内核 ExportDictionary（dbcore v0.12.0）
 // 的 fynequery 接入——把当前库的结构导出为 Markdown 文档。
@@ -17,8 +17,8 @@ import (
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/storage"
 
-	dbcore "github.com/Ben-guanzhi/dbcore"
 	"fynequery/db"
+	dbcore "github.com/Ben-guanzhi/dbcore"
 )
 
 // dictSource 把 Session 的目录能力适配成内核的 DictionarySource。
@@ -97,4 +97,3 @@ func (ws *workspace) exportDictionary() {
 		})
 	})
 }
-

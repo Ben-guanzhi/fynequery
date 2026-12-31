@@ -14,10 +14,10 @@ type fakeKVSession struct {
 	*fakeSession
 }
 
-func (fakeKVSession) KeyMeta(string) (db.KeyMeta, error)      { return db.KeyMeta{}, nil }
-func (fakeKVSession) DeleteKey(string) error                   { return nil }
-func (fakeKVSession) RenameKey(string, string) error           { return nil }
-func (fakeKVSession) SetKeyTTL(string, time.Duration) error    { return nil }
+func (fakeKVSession) KeyMeta(string) (db.KeyMeta, error)    { return db.KeyMeta{}, nil }
+func (fakeKVSession) DeleteKey(string) error                { return nil }
+func (fakeKVSession) RenameKey(string, string) error        { return nil }
+func (fakeKVSession) SetKeyTTL(string, time.Duration) error { return nil }
 func (fakeKVSession) Browse(o db.BrowseOptions) (proto.QueryResult, error) {
 	return proto.QueryResult{}, nil
 }

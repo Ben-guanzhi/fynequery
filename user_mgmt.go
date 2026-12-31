@@ -8,9 +8,9 @@ package main
 import (
 	"context"
 	"errors"
-	"time"
 	"fmt"
 	"strings"
+	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -124,7 +124,7 @@ func (ws *workspace) showUserDialog(ua dbcore.UserAdmin, users []userRow) {
 			if host == "" {
 				host = "%"
 			}
-				runUserDDL("New user", ua.CreateUserDDL(p.user, host, p.password))
+			runUserDDL("New user", ua.CreateUserDDL(p.user, host, p.password))
 		})
 	})
 
@@ -166,7 +166,7 @@ func (ws *workspace) showUserDialog(ua dbcore.UserAdmin, users []userRow) {
 		if host == "" {
 			host = "%"
 		}
-			runUserDDL("Grant", ua.GrantDatabaseDDL(u.user, u.host, ws.currentDB))
+		runUserDDL("Grant", ua.GrantDatabaseDDL(u.user, u.host, ws.currentDB))
 	})
 
 	body := container.NewBorder(

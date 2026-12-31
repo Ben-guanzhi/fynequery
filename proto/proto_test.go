@@ -408,7 +408,9 @@ func TestServeCancelRoundTrip(t *testing.T) {
 func TestServeEncodesNotSupportedCodes(t *testing.T) {
 	reqR, reqW := io.Pipe()
 	respR, respW := io.Pipe()
-	go func() { _ = serve(unsupportedHandler{}, Banner{Proto: ProtocolName, Version: ProtocolVersion}, reqR, respW) }()
+	go func() {
+		_ = serve(unsupportedHandler{}, Banner{Proto: ProtocolName, Version: ProtocolVersion}, reqR, respW)
+	}()
 
 	c := &client{w: reqW, r: bufio.NewReader(respR)}
 	c.r.ReadString('\n') // banner

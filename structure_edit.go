@@ -16,8 +16,8 @@ import (
 	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/widget"
 
-	"github.com/Ben-guanzhi/dbcore"
 	"fynequery/db"
+	"github.com/Ben-guanzhi/dbcore"
 	dbcoreddl "github.com/Ben-guanzhi/dbcore/ddl"
 
 	"fynequery/proto"
@@ -26,7 +26,7 @@ import (
 // colEdit is one row of the structure dialog: an existing column's fields or
 // a brand-new column being added.
 type colEdit struct {
-	name      string
+	name string
 	// oldName is the column's name when the dialog opened; a non-empty
 	// oldName that differs from nameEntry's text is a RENAME (the kernel's
 	// RenameColumn keeps the data, unlike a drop+add which loses it).

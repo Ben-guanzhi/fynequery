@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Ben-guanzhi/dbcore"
 	"fyne.io/fyne/v2/dialog"
+	"github.com/Ben-guanzhi/dbcore"
 )
 
 // generateTestData reads the table's columns, asks the kernel for INSERTs and

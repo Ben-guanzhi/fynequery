@@ -42,9 +42,9 @@ type sidebar struct {
 	onMoreKeys    func()                      // "load more keys" row (KV, paged inventory)
 	onHistoryPick func(string)                // a history entry was picked: load into the query editor
 	// 片段库（片段 tab）：跨连接复用的命名 SQL 块。
-	onSnippetPick    func(string)   // a snippet was picked: load its SQL into the editor
-	snippetStore     *snippetStore  // 数据层（main 里初始化并 load）
-	snippetSel       string         // 当前选中的片段名
+	onSnippetPick     func(string)  // a snippet was picked: load its SQL into the editor
+	snippetStore      *snippetStore // 数据层（main 里初始化并 load）
+	snippetSel        string        // 当前选中的片段名
 	currentEditorText func() string // 取当前编辑器内容（main 接线）
 	// saved-query panel (查询 tab)
 	onQueryRun  func(q SavedQuery) // open + run a saved query

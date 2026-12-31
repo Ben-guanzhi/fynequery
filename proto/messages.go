@@ -16,13 +16,13 @@ package proto
 // they do not change; the kernel's equivalent names are listed in kernel.go for
 // a host that speaks the kernel protocol.
 const (
-	MethodMeta     = "meta"
-	MethodOpen     = "open"
-	MethodClose    = "close"
-	MethodTables   = "tables"
-	MethodColumns  = "columns"
-	MethodQuery    = "query"
-	MethodBrowse = "browse"
+	MethodMeta    = "meta"
+	MethodOpen    = "open"
+	MethodClose   = "close"
+	MethodTables  = "tables"
+	MethodColumns = "columns"
+	MethodQuery   = "query"
+	MethodBrowse  = "browse"
 	// MethodBrowsePage is the structured-page browse (Schema, Offset, Where,
 	// Filter, Sort). It is additive: a plugin built before it answers
 	// ERR_NOT_SUPPORTED ("unknown method") instead of silently ignoring Offset.
