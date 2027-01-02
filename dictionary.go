@@ -5,8 +5,8 @@ package main
 //
 // 内核签名的目录面是 DictionarySource（三个方法）；fynequery 的 Session 只
 // 暴露 Tables/Columns（插件会话没有外键面），所以用一个薄适配把 Session 包成
-// DictionarySource——**不必为了导出字典实现整个 SQLDriver**。外键面返回空，
-// 字典里的「键」列只有 PK。
+// DictionarySource——**不必为了导出字典实现整个 SQLDriver**。外键面显式报
+// ErrNotSupported（内核忽略该错），字典里的「键」列只有 PK。
 
 import (
 	"context"
@@ -53,10 +53,11 @@ func (d dictSource) ListColumns(_ context.Context, _, table string) ([]dbcore.Co
 	return out, nil
 }
 
-// ListForeignKeys：插件会话的 proto 没有外键面——字典里就没有 FK 标注
-// （不是错误，是能力的诚实边界）。
+// ListForeignKeys：插件会话的 proto 没有外键面，所以字典里没有 FK 标注。
+// 显式报 ErrNotSupported 而不是 nil, nil：后者把「没有这个能力」说成「外键为空」，
+// 违反 P19（不把「没有」说成零）。内核 ExportDictionary 会忽略该错误，输出不变。
 func (d dictSource) ListForeignKeys(_ context.Context, _, _ string) ([]dbcore.ForeignKeyInfo, error) {
-	return nil, nil
+	return nil, fmt.Errorf("%w: plugin session has no foreign-key surface", dbcore.ErrNotSupported)
 }
 
 // exportDictionary 生成当前库的数据字典并让用户选保存位置。
